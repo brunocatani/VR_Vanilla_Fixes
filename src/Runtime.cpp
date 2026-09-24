@@ -1,4 +1,5 @@
 #include "Runtime.h"
+#include "RecoilRecovery.h"
 #include "LoadedCells.h"
 #include "PatchSchedule.h"
 #include "WeaponMaterialVisibility.h"
@@ -72,6 +73,7 @@ namespace vvf {
                 _installed = true;
                 spdlog::info("Object-load and inventory-transition tracking installed; startup catch-up and event-driven material patching enabled");
                 spdlog::info("Material culling revision=2: native visibility setter with parent geometry invalidation");
+                spdlog::info("Recoil recovery: equipped-player zero springs corrected to 150; nonzero values preserved");
                 spdlog::info("Loose visibility diagnostics: revision=1 enabled={} referenceLimit={} observationsMs=0,1000,10000", loose_weapon_trace::enabled, loose_weapon_trace::referenceLimit);
             }
             void reset()
@@ -106,6 +108,7 @@ namespace vvf {
                 if (!_installed || !_active || _loading.load(std::memory_order_acquire)) return;
                 auto* player = RE::PlayerCharacter::GetSingleton();
                 if (!player || !player->Get3D() || !player->GetParentCell()) return;
+                recoil_recovery::repairEquippedWeapon(player);
                 const auto now = GetTickCount64();
                 const auto revision = weapon_texture_alpha::revision();
                 if (_startup) { _cells.capture(); _startup = false; }
