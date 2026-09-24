@@ -1,7 +1,7 @@
 {
   "version": 3,
   "configurePresets": [{
-    "name": "custom-fast",
+    "name": "fast",
     "generator": "Visual Studio 17 2022",
     "architecture": "x64",
     "binaryDir": "${sourceDir}/build-fast",
@@ -9,7 +9,8 @@
       "CMAKE_TOOLCHAIN_FILE": "C:/vcpkg/scripts/buildsystems/vcpkg.cmake",
       "VCPKG_TARGET_TRIPLET": "x64-windows-static",
       "CMAKE_MSVC_RUNTIME_LIBRARY": "MultiThreaded$<$<CONFIG:Debug>:Debug>",
-      "BUILD_TESTING": true
+      "BUILD_TESTING": true,
+      "POST_BUILD_COPY_PLUGIN": false
     }
   }]
 }

@@ -22,12 +22,24 @@ target_precompile_headers(VRVanillaFixes PRIVATE src/PCH.h)
 target_link_libraries(VRVanillaFixes PRIVATE CommonLibF4::CommonLibF4 Microsoft::DirectXTex ZLIB::ZLIB)
 target_compile_options(VRVanillaFixes PRIVATE /W4 /wd4715 /utf-8 /Zi /permissive- /Zc:preprocessor /MP2)
 target_link_options(VRVanillaFixes PRIVATE /INCREMENTAL:NO /DEBUG:FULL)
-# Local staging is the default. Installing/enabling a new MO2 mod is explicit.
-set(COPY_PLUGIN_BASE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/stage" CACHE PATH "Plugin staging/deployment root")
-add_custom_command(TARGET VRVanillaFixes POST_BUILD
-  COMMAND ${CMAKE_COMMAND} -E make_directory "${COPY_PLUGIN_BASE_PATH}/F4SE/Plugins"
-  COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:VRVanillaFixes>" "${COPY_PLUGIN_BASE_PATH}/F4SE/Plugins/"
-  COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_PDB_FILE:VRVanillaFixes>" "${COPY_PLUGIN_BASE_PATH}/F4SE/Plugins/")
+# Match ROCK's build-driven deployment; machine-specific destinations belong
+# in the ignored CMakeUserPresets.json custom-fast preset.
+option(POST_BUILD_COPY_PLUGIN "Copy VRVanillaFixes.dll and .pdb to configured mod roots after building." OFF)
+set(COPY_PLUGIN_BASE_PATH "" CACHE STRING "Semicolon-separated mod roots that contain F4SE/Plugins.")
+if(POST_BUILD_COPY_PLUGIN)
+  if(COPY_PLUGIN_BASE_PATH STREQUAL "")
+    message(FATAL_ERROR "COPY_PLUGIN_BASE_PATH must be set when POST_BUILD_COPY_PLUGIN is enabled.")
+  endif()
+  foreach(copy_path IN LISTS COPY_PLUGIN_BASE_PATH)
+    message(STATUS "Post-build deployment: ${copy_path}/F4SE/Plugins/")
+    add_custom_command(TARGET VRVanillaFixes POST_BUILD
+      COMMENT "Copying VRVanillaFixes.dll and .pdb to '${copy_path}/F4SE/Plugins/'"
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${copy_path}/F4SE/Plugins"
+      COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:VRVanillaFixes>" "${copy_path}/F4SE/Plugins/"
+      COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_PDB_FILE:VRVanillaFixes>" "${copy_path}/F4SE/Plugins/"
+      VERBATIM)
+  endforeach()
+endif()
 include(CTest)
 if(BUILD_TESTING)
   add_executable(TextureAlphaTests tests/TextureAlphaTests.cpp src/TextureAlpha.cpp)
