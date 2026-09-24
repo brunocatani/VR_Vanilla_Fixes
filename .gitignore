@@ -1,0 +1,5 @@
+build*/
+stage/
+CMakeUserPresets.json
+.vs/
+*.user

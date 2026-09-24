@@ -1,0 +1,299 @@
+#include "Runtime.h"
+#include "LoadedCells.h"
+#include "PatchSchedule.h"
+#include "WeaponMaterialVisibility.h"
+#include "WeaponSceneTraversal.h"
+#include "WeaponTextureAlphaCache.h"
+#include "WorldWeaponVisibilityEvents.h"
+#include "Log.h"
+#include <RE/Bethesda/Events.h>
+#include <memory>
+
+namespace vvf {
+    namespace {
+        using LoadEvent = RE::TESObjectLoadedEvent;
+        using LoadSink = RE::BSTEventSink<LoadEvent>;
+        using Clock = std::chrono::steady_clock;
+        bool isWeapon(const RE::TESObjectREFR* ref)
+        {
+            const auto* base = ref ? ref->GetObjectReference() : nullptr;
+            return base && base->Is(RE::ENUM_FORM_ID::kWEAP);
+        }
+        bool readNativeWeaponRoots(RE::PlayerCharacter* player, RE::NiAVObject*& primary,
+            RE::NiAVObject*& offset, unsigned& stage)
+        {
+            __try {
+                // Constructor 140EED4F0 initializes both pointer slots. Native
+                // 140EF93A0 reads +708 as a scene node; 140EF5BE0 reads +718
+                // and supplies it to the first-person arm placement routine.
+                const auto* bytes = reinterpret_cast<const char*>(player);
+                stage = 1;
+                primary = *reinterpret_cast<RE::NiAVObject* const*>(bytes + 0x708);
+                offset = *reinterpret_cast<RE::NiAVObject* const*>(bytes + 0x718);
+                RE::NiAVObject* roots[]{ primary, offset };
+                for (auto* root : roots) {
+                    ++stage;
+                    if (!root) continue;
+                    const auto p = reinterpret_cast<std::uintptr_t>(root);
+                    if (p < 0x10000 || p >= 0x800000000000 || (p & 7) || !root->IsNode()) return false;
+                }
+                stage = 0;
+                return true;
+            } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+        }
+
+        class Runtime final : public LoadSink, public RE::BSTEventSink<RE::MenuOpenCloseEvent>
+        {
+        public:
+            ~Runtime() override
+            {
+                if (_installed) {
+                    REL::Relocation<void (*)(LoadSink*)>{ REL::Offset(0x41EEB0) }(this);
+                    if (auto* ui = RE::UI::GetSingleton()) ui->UnregisterSink<RE::MenuOpenCloseEvent>(this);
+                }
+                reset();
+                weapon_texture_alpha::stop();
+            }
+            void install()
+            {
+                // 14041EE80/14041EEB0 obtain 14042B8D0 then register/unregister.
+                REL::Relocation<void (*)(LoadSink*)>{ REL::Offset(0x41EE80) }(this);
+                if (auto* ui = RE::UI::GetSingleton()) ui->RegisterSink<RE::MenuOpenCloseEvent>(this);
+                weapon_texture_alpha::start();
+                _installed = true;
+                spdlog::info("Object-load tracking installed; startup catch-up and event-driven material patching enabled");
+            }
+            void reset()
+            {
+                _active = false;
+                for (std::size_t i = 0; i < _count; ++i) _slots[i].clear();
+                _equipped.clear();
+                _equippedSchedule = {};
+                _weapon.reset();
+                _firstPerson.reset();
+                _equippedKey = 0;
+                _equippedForm = 0;
+                _cells = {};
+                _count = _cursor = _jobs = 0;
+                _pending.discard();
+                _frames = 0;
+                _scans = _changed = _admitted = _events = _startupReferences = 0;
+            }
+            void begin()
+            {
+                _active = true;
+                _startup = true;
+                _dirty.store(true, std::memory_order_release);
+                spdlog::info("New session: startup weapon patch scheduled");
+            }
+            void update()
+            {
+                if (!_installed || !_active || _loading.load(std::memory_order_acquire)) return;
+                auto* player = RE::PlayerCharacter::GetSingleton();
+                if (!player || !player->Get3D() || !player->GetParentCell()) return;
+                const auto now = GetTickCount64();
+                const auto revision = weapon_texture_alpha::revision();
+                if (_startup) { _cells.capture(); _startup = false; }
+                if (_overflow.exchange(false, std::memory_order_acq_rel)) {
+                    // Lost events require one bounded reconciliation, never a
+                    // permanent polling path. Normally this branch stays idle.
+                    spdlog::warn("Object-load queue overflow: scheduling one loaded-cell reconciliation");
+                    _cells.capture();
+                }
+                world_weapon_material_visibility::ObjectLoadEvent event;
+                for (unsigned n = 0; n < 256 && _pending.pop(event); ++n) {
+                    ++_events;
+                    if (!event.loaded) { remove(event.referenceID); continue; }
+                    if (event.referenceID == 0x14) _dirty.store(true, std::memory_order_release);
+                    auto* ref = RE::TESForm::GetFormByID<RE::TESObjectREFR>(event.referenceID);
+                    admit(ref, now);
+                }
+                if (_cells.active) {
+                    std::array<RE::NiPointer<RE::TESObjectREFR>, 256> batch;
+                    std::size_t written = 0;
+                    _cells.next(batch, written);
+                    _startupReferences += written;
+                    for (std::size_t i = 0; i < written; ++i) admit(batch[i].get(), now);
+                    if (!_cells.active) spdlog::info("Startup discovery complete: references={} weapons={}", _startupReferences, _count);
+                }
+                updateEquipped(player, now, revision);
+                // The fixed registry is weak ownership plus owned cull leaves.
+                // Settled entries are skipped without touching their scene.
+                unsigned processed = 0;
+                const auto deadline = Clock::now() + std::chrono::milliseconds(1);
+                for (std::size_t visited = 0; _jobs && visited < _count && processed < 4; ++visited) {
+                    _cursor %= _count;
+                    auto& slot = _slots[_cursor++];
+                    if (!slot.schedule.ready(now, revision)) continue;
+                    ++processed;
+                    const auto ref = slot.handle.get();
+                    if (!ref || ref->IsDeleted() || ref->IsDisabled() || !isWeapon(ref.get())) {
+                        remove(slot.id); continue;
+                    }
+                    const RE::NiPointer<RE::NiAVObject> root{ ref->Get3D() };
+                    if (!root) {
+                        slot.schedule.finish(false, true, now, revision);
+                        if (!slot.schedule.active) {
+                            --_jobs;
+                            spdlog::warn("Weapon model never became ready: reference={:08X}", slot.id);
+                        }
+                        continue;
+                    }
+                    if (!slot.visibility) slot.visibility = std::make_unique<weapon_material_visibility::State>();
+                    const std::array<RE::NiAVObject*, 1> roots{ root.get() };
+                    const auto result = slot.visibility->update(roots, ref->GetObjectReference()->GetFormID());
+                    ++_scans;
+                    if (result.changed) {
+                        ++_changed;
+                        spdlog::info("Loose weapon patched: reference={:08X} weapon={:08X}", slot.id, ref->GetObjectReference()->GetFormID());
+                    }
+                    slot.schedule.finish(result.texturesPending, result.materialUnavailable, now, revision);
+                    if (!slot.schedule.active) --_jobs;
+                    if (Clock::now() >= deadline) break;
+                }
+                if (_frames < 601) ++_frames;
+                if (_frames == 1 || _frames == 120 || _frames == 600) {
+                    spdlog::info("Material runtime: frame={} loadEvents={} startupRefs={} admitted={} tracked={} scenePasses={} patched={}",
+                        _frames, _events, _startupReferences, _admitted, _count, _scans, _changed);
+                }
+            }
+
+        private:
+            RE::BSEventNotifyControl ProcessEvent(const LoadEvent& event, RE::BSTEventSource<LoadEvent>*) override
+            {
+                // Publisher 14041EEE0 copies form ID at +0 and loaded at +4.
+                // 1403EDE29 (3D assignment) and 1403F5622/5639 (cell movement)
+                // publish dynamic references too. 140448C40 serializes callbacks.
+                if (!_pending.push({ event.formID, event.loaded })) _overflow.store(true, std::memory_order_release);
+                return RE::BSEventNotifyControl::kContinue;
+            }
+            RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent& event, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
+            {
+                const std::string_view name{ event.menuName.c_str() ? event.menuName.c_str() : "" };
+                if (name == "LoadingMenu") _loading.store(event.opening, std::memory_order_release);
+                if (!event.opening && (name == "ExamineMenu" || name == "LoadingMenu")) _dirty.store(true, std::memory_order_release);
+                return RE::BSEventNotifyControl::kContinue;
+            }
+            void admit(RE::TESObjectREFR* ref, std::uint64_t now)
+            {
+                if (!isWeapon(ref) || ref->IsDeleted() || ref->IsDisabled()) return;
+                const auto handle = ref->GetHandle();
+                if (!handle) return;
+                std::size_t i = 0;
+                while (i < _count && _slots[i].id != ref->GetFormID()) ++i;
+                if (i == _slots.size()) { VVF_SAMPLE_WARN("World weapon registry full: {}", _count); return; }
+                if (i == _count) { ++_count; ++_admitted; }
+                auto& slot = _slots[i];
+                if (slot.handle != handle) {
+                    if (slot.schedule.active) --_jobs;
+                    slot.clear();
+                }
+                slot.id = ref->GetFormID();
+                slot.handle = handle;
+                if (!slot.schedule.active) ++_jobs;
+                slot.schedule.request(now);
+            }
+            void remove(std::uint32_t id)
+            {
+                for (std::size_t i = 0; i < _count; ++i) {
+                    if (_slots[i].id != id) continue;
+                    if (_slots[i].schedule.active) --_jobs;
+                    _slots[i].clear();
+                    --_count;
+                    if (i != _count) _slots[i] = std::move(_slots[_count]);
+                    _slots[_count] = {};
+                    return;
+                }
+            }
+            void updateEquipped(RE::PlayerCharacter* player, std::uint64_t now, std::uint64_t revision)
+            {
+                auto* process = player->currentProcess ? player->currentProcess->middleHigh : nullptr;
+                const auto* base = process && !process->equippedItems.empty() ? process->equippedItems[0].item.object : nullptr;
+                const auto form = base && base->Is(RE::ENUM_FORM_ID::kWEAP) ? base->GetFormID() : 0;
+                const bool dirty = _dirty.exchange(false, std::memory_order_acq_rel);
+                if (dirty || _firstPerson.get() != player->firstPerson3D.get() || form != _equippedForm) {
+                    _firstPerson = player->firstPerson3D;
+                    _weapon.reset();
+                    // One bounded name lookup when the equipped graph changes.
+                    weapon_scene::visitScene(_firstPerson.get(), [&](RE::NiAVObject* node) {
+                        if (node->name == "Weapon") { _weapon.reset(node); return false; }
+                        return true;
+                    });
+                    _equippedForm = form;
+                    _equippedSchedule.request(now);
+                }
+                // Retain the exact native roots used by the proven equipped
+                // fix (ROCK Fo4VrRuntime PlayerNodes: +708/+718). Only these
+                // roots and their immediate child identities are checked here;
+                // material/geometry traversal is scheduled on composition change.
+                std::array<RE::NiAVObject*, 3> roots{ _weapon.get() };
+                unsigned stage = 0;
+                if (!readNativeWeaponRoots(player, roots[1], roots[2], stage)) {
+                    VVF_SAMPLE_WARN("Equipped weapon roots unavailable: stage={}", stage);
+                    return;
+                }
+                std::uint64_t key = form;
+                for (auto* root : roots) {
+                    key = (key ^ reinterpret_cast<std::uintptr_t>(root)) * 1099511628211ull;
+                    if (auto* node = root ? root->IsNode() : nullptr) {
+                        const auto end = (std::min)(std::size_t{32}, static_cast<std::size_t>(node->children.capacity()));
+                        for (std::size_t i = 0; i < end; ++i) key = (key ^ reinterpret_cast<std::uintptr_t>(node->children[static_cast<std::uint16_t>(i)].get())) * 1099511628211ull;
+                    }
+                }
+                if (key != _equippedKey) { _equippedKey = key; _equippedSchedule.request(now); }
+                if (!form) {
+                    _equipped.clear();
+                    _equippedSchedule = {};
+                    return;
+                }
+                if (!_equippedSchedule.ready(now, revision)) return;
+                const auto result = _equipped.update(roots, form);
+                ++_scans;
+                _equippedSchedule.finish(result.texturesPending, result.materialUnavailable, now, revision);
+                if (result.changed) {
+                    ++_changed;
+                    spdlog::info("Equipped weapon patched: weapon={:08X}", form);
+                    // Versioned event contract: 0x56564601, no payload, game
+                    // thread. Optional collision consumers refresh their cache.
+                    F4SE::GetMessagingInterface()->Dispatch(0x56564601, nullptr, 0, nullptr);
+                }
+            }
+            struct Slot {
+                std::uint32_t id = 0;
+                RE::ObjectRefHandle handle;
+                std::unique_ptr<weapon_material_visibility::State> visibility;
+                PatchSchedule schedule;
+                void clear() { if (visibility) visibility->clear(); *this = {}; }
+            };
+            world_weapon_material_visibility::PendingEvents _pending;
+            std::atomic<bool> _overflow{false}, _loading{false}, _dirty{true};
+            std::array<Slot, 1024> _slots{};
+            std::size_t _count = 0, _cursor = 0, _jobs = 0;
+            LoadedCells _cells;
+            weapon_material_visibility::State _equipped;
+            PatchSchedule _equippedSchedule;
+            RE::NiPointer<RE::NiAVObject> _firstPerson, _weapon;
+            std::uint64_t _equippedKey = 0, _scans = 0, _changed = 0, _admitted = 0, _events = 0, _startupReferences = 0;
+            std::uint32_t _equippedForm = 0;
+            unsigned _frames = 0;
+            bool _installed = false, _active = false, _startup = false;
+        };
+        Runtime& runtime() { static Runtime value; return value; }
+    }
+    bool install()
+    {
+        // Construct engine sources before our sink, for reverse exit order.
+        (void)REL::Relocation<RE::BSTEventSource<LoadEvent>* (*)()>{ REL::Offset(0x42B8D0) }();
+        if (!RE::UI::GetSingleton()) return false;
+        runtime().install();
+        return true;
+    }
+    void beginSession() { runtime().begin(); }
+    void endSession() { runtime().reset(); }
+    void update() noexcept
+    {
+        try { runtime().update(); }
+        catch (const std::exception& e) { VVF_SAMPLE_WARN("Material update failed: {}", e.what()); }
+        catch (...) { VVF_SAMPLE_WARN("Material update failed"); }
+    }
+}
