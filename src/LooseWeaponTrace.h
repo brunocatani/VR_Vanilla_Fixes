@@ -12,8 +12,8 @@ namespace vvf::loose_weapon_trace {
     inline constexpr std::size_t referenceLimit = 64;
     inline constexpr std::size_t detailLimit = 96;
 
-    // Read-only observations after patch work settles. Each reference consumes
-    // this schedule once per session, regardless of repeated load notifications.
+    // Read-only observations after patch work settles. Repeated load notifications
+    // cannot rearm it. A real drop can start a new trace, within the session cap.
     // No diagnostic can restart the material patch job or reassert a cull.
     struct Schedule {
         static constexpr std::array<std::uint64_t, 3> delays{ 0, 1000, 10000 };

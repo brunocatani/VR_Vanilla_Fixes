@@ -14,6 +14,8 @@ namespace vvf {
     namespace {
         using LoadEvent = RE::TESObjectLoadedEvent;
         using LoadSink = RE::BSTEventSink<LoadEvent>;
+        using ContainerEvent = RE::TESContainerChangedEvent;
+        using ContainerSink = RE::BSTEventSink<ContainerEvent>;
         using Clock = std::chrono::steady_clock;
         bool isWeapon(const RE::TESObjectREFR* ref)
         {
@@ -43,13 +45,14 @@ namespace vvf {
             } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
         }
 
-        class Runtime final : public LoadSink, public RE::BSTEventSink<RE::MenuOpenCloseEvent>
+        class Runtime final : public LoadSink, public ContainerSink, public RE::BSTEventSink<RE::MenuOpenCloseEvent>
         {
         public:
             ~Runtime() override
             {
                 if (_installed) {
                     REL::Relocation<void (*)(LoadSink*)>{ REL::Offset(0x41EEB0) }(this);
+                    REL::Relocation<void (*)(ContainerSink*)>{ REL::Offset(0x41D910) }(this);
                     if (auto* ui = RE::UI::GetSingleton()) ui->UnregisterSink<RE::MenuOpenCloseEvent>(this);
                 }
                 reset();
@@ -59,10 +62,15 @@ namespace vvf {
             {
                 // 14041EE80/14041EEB0 obtain 14042B8D0 then register/unregister.
                 REL::Relocation<void (*)(LoadSink*)>{ REL::Offset(0x41EE80) }(this);
+                // Container registration/unregistration 14041D8E0/14041D910
+                // share source 14042ABB0. Drops bypass object-load events when
+                // reusing an inventory reference, but 1403E2770 always sends
+                // the dropped reference through SendContainerChangedEvent.
+                REL::Relocation<void (*)(ContainerSink*)>{ REL::Offset(0x41D8E0) }(this);
                 if (auto* ui = RE::UI::GetSingleton()) ui->RegisterSink<RE::MenuOpenCloseEvent>(this);
                 weapon_texture_alpha::start();
                 _installed = true;
-                spdlog::info("Object-load tracking installed; startup catch-up and event-driven material patching enabled");
+                spdlog::info("Object-load and inventory-transition tracking installed; startup catch-up and event-driven material patching enabled");
                 spdlog::info("Material culling revision=2: native visibility setter with parent geometry invalidation");
                 spdlog::info("Loose visibility diagnostics: revision=1 enabled={} referenceLimit={} observationsMs=0,1000,10000", loose_weapon_trace::enabled, loose_weapon_trace::referenceLimit);
             }
@@ -76,12 +84,15 @@ namespace vvf {
                 _firstPerson.reset();
                 _equippedKey = 0;
                 _equippedForm = 0;
+                _equippedInstance = 0;
                 _cells = {};
                 _count = _cursor = _jobs = 0;
                 _auditSlots = _auditCursor = _tracedReferences = 0;
                 _pending.discard();
+                _containerChanges.discard();
                 _frames = 0;
                 _scans = _changed = _admitted = _events = _startupReferences = 0;
+                _containerEvents = _worldDrops = 0;
             }
             void begin()
             {
@@ -101,7 +112,7 @@ namespace vvf {
                 if (_overflow.exchange(false, std::memory_order_acq_rel)) {
                     // Lost events require one bounded reconciliation, never a
                     // permanent polling path. Normally this branch stays idle.
-                    spdlog::warn("Object-load queue overflow: scheduling one loaded-cell reconciliation");
+                    spdlog::warn("Weapon event queue overflow: scheduling one loaded-cell reconciliation");
                     _cells.capture();
                 }
                 world_weapon_material_visibility::ObjectLoadEvent event;
@@ -111,6 +122,24 @@ namespace vvf {
                     if (event.referenceID == 0x14) _dirty.store(true, std::memory_order_release);
                     auto* ref = RE::TESForm::GetFormByID<RE::TESObjectREFR>(event.referenceID);
                     admit(ref, now, "object-loaded");
+                }
+                world_weapon_material_visibility::ContainerChangeEvent change;
+                for (unsigned n = 0; n < 64 && _containerChanges.pop(change); ++n) {
+                    ++_containerEvents;
+                    const auto* base = RE::TESForm::GetFormByID(change.baseObjectID);
+                    if (!base || !base->Is(RE::ENUM_FORM_ID::kWEAP)) continue;
+                    if (change.oldContainerID == 0x14 || change.newContainerID == 0x14)
+                        _dirty.store(true, std::memory_order_release);
+                    if (!world_weapon_material_visibility::entersWorld(change)) continue;
+                    ++_worldDrops;
+                    auto* ref = RE::TESForm::GetFormByID<RE::TESObjectREFR>(change.referenceID);
+                    spdlog::info("Weapon inventory-to-world transition: ref={:08X} weapon={:08X} oldContainer={:08X} count={} resolved={} root={:X}",
+                        change.referenceID, change.baseObjectID, change.oldContainerID, change.count,
+                        ref != nullptr, reinterpret_cast<std::uintptr_t>(ref ? ref->Get3D() : nullptr));
+                    // Requeue even a previously settled reference: a drop can
+                    // reuse its form ID while replacing/resetting the world 3D.
+                    // Missing 3D waits in the existing bounded patch job.
+                    admit(ref, now, "inventory-drop", true);
                 }
                 if (_cells.active) {
                     std::array<RE::NiPointer<RE::TESObjectREFR>, 256> batch;
@@ -173,8 +202,8 @@ namespace vvf {
                 if constexpr (loose_weapon_trace::enabled) traceLooseModels(now);
                 if (_frames < 601) ++_frames;
                 if (_frames == 1 || _frames == 120 || _frames == 600) {
-                    spdlog::info("Material runtime: frame={} loadEvents={} startupRefs={} admitted={} tracked={} scenePasses={} patched={}",
-                        _frames, _events, _startupReferences, _admitted, _count, _scans, _changed);
+                    spdlog::info("Material runtime: frame={} loadEvents={} containerEvents={} drops={} startupRefs={} admitted={} tracked={} scenePasses={} patched={}",
+                        _frames, _events, _containerEvents, _worldDrops, _startupReferences, _admitted, _count, _scans, _changed);
                 }
             }
 
@@ -187,6 +216,18 @@ namespace vvf {
                 if (!_pending.push({ event.formID, event.loaded })) _overflow.store(true, std::memory_order_release);
                 return RE::BSEventNotifyControl::kContinue;
             }
+            RE::BSEventNotifyControl ProcessEvent(const ContainerEvent& event, RE::BSTEventSource<ContainerEvent>*) override
+            {
+                // 14041D940 writes old/new/base/count/ref/unique at +0/+4/+8/
+                // +C/+10/+14. 1403E3C60 preserves those arguments, and the drop
+                // sender 1403E2770 supplies newContainer=null and the dropped
+                // form ID. 140444D40 holds its source lock around callbacks.
+                // No reference lookup, graph mutation, or logging on this thread.
+                if (!_containerChanges.push({ event.referenceFormID, event.baseObjectFormID,
+                    event.oldContainerFormID, event.newContainerFormID, event.itemCount }))
+                    _overflow.store(true, std::memory_order_release);
+                return RE::BSEventNotifyControl::kContinue;
+            }
             RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent& event, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
             {
                 const std::string_view name{ event.menuName.c_str() ? event.menuName.c_str() : "" };
@@ -194,7 +235,7 @@ namespace vvf {
                 if (!event.opening && (name == "ExamineMenu" || name == "LoadingMenu")) _dirty.store(true, std::memory_order_release);
                 return RE::BSEventNotifyControl::kContinue;
             }
-            void admit(RE::TESObjectREFR* ref, std::uint64_t now, const char* source)
+            void admit(RE::TESObjectREFR* ref, std::uint64_t now, const char* source, bool modelTransition = false)
             {
                 if (!isWeapon(ref) || ref->IsDeleted() || ref->IsDisabled()) return;
                 const auto handle = ref->GetHandle();
@@ -214,6 +255,10 @@ namespace vvf {
                 slot.id = ref->GetFormID();
                 slot.handle = handle;
                 if constexpr (loose_weapon_trace::enabled) {
+                    if (modelTransition && _tracedReferences < loose_weapon_trace::referenceLimit) {
+                        if (slot.trace.schedule.pending()) --_auditSlots;
+                        slot.trace = {};
+                    }
                     if (!slot.trace.sampled && _tracedReferences < loose_weapon_trace::referenceLimit) {
                         slot.trace.sampled = true;
                         ++_tracedReferences;
@@ -276,8 +321,9 @@ namespace vvf {
                 auto* process = player->currentProcess ? player->currentProcess->middleHigh : nullptr;
                 const auto* base = process && !process->equippedItems.empty() ? process->equippedItems[0].item.object : nullptr;
                 const auto form = base && base->Is(RE::ENUM_FORM_ID::kWEAP) ? base->GetFormID() : 0;
+                const auto instance = form ? reinterpret_cast<std::uintptr_t>(process->equippedItems[0].item.instanceData.get()) : 0;
                 const bool dirty = _dirty.exchange(false, std::memory_order_acq_rel);
-                if (dirty || _firstPerson.get() != player->firstPerson3D.get() || form != _equippedForm) {
+                if (dirty || _firstPerson.get() != player->firstPerson3D.get() || form != _equippedForm || instance != _equippedInstance) {
                     _firstPerson = player->firstPerson3D;
                     _weapon.reset();
                     // One bounded name lookup when the equipped graph changes.
@@ -286,6 +332,7 @@ namespace vvf {
                         return true;
                     });
                     _equippedForm = form;
+                    _equippedInstance = instance;
                     _equippedSchedule.request(now);
                 }
                 // Retain the exact native roots used by the proven equipped
@@ -337,7 +384,8 @@ namespace vvf {
                 } trace;
                 void clear() { if (visibility) visibility->clear(); *this = {}; }
             };
-            world_weapon_material_visibility::PendingEvents _pending;
+            world_weapon_material_visibility::PendingObjectLoads _pending;
+            world_weapon_material_visibility::PendingContainerChanges _containerChanges;
             std::atomic<bool> _overflow{false}, _loading{false}, _dirty{true};
             std::array<Slot, 1024> _slots{};
             std::size_t _count = 0, _cursor = 0, _jobs = 0;
@@ -347,6 +395,8 @@ namespace vvf {
             PatchSchedule _equippedSchedule;
             RE::NiPointer<RE::NiAVObject> _firstPerson, _weapon;
             std::uint64_t _equippedKey = 0, _scans = 0, _changed = 0, _admitted = 0, _events = 0, _startupReferences = 0;
+            std::uint64_t _containerEvents = 0, _worldDrops = 0;
+            std::uintptr_t _equippedInstance = 0;
             std::uint32_t _equippedForm = 0;
             unsigned _frames = 0;
             bool _installed = false, _active = false, _startup = false;
@@ -357,6 +407,7 @@ namespace vvf {
     {
         // Construct engine sources before our sink, for reverse exit order.
         (void)REL::Relocation<RE::BSTEventSource<LoadEvent>* (*)()>{ REL::Offset(0x42B8D0) }();
+        (void)REL::Relocation<RE::BSTEventSource<ContainerEvent>* (*)()>{ REL::Offset(0x42ABB0) }();
         if (!RE::UI::GetSingleton()) return false;
         runtime().install();
         return true;

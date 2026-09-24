@@ -13,15 +13,31 @@ namespace vvf::world_weapon_material_visibility
         bool loaded = false;
     };
 
-    // The native object-load source serializes callbacks under one lock
-    // (140448C40). That is one logical producer, possibly on loading threads;
-    // the game-frame consumer alone owns references and scene mutations.
+    struct ContainerChangeEvent
+    {
+        std::uint32_t referenceID = 0;
+        std::uint32_t baseObjectID = 0;
+        std::uint32_t oldContainerID = 0;
+        std::uint32_t newContainerID = 0;
+        std::int32_t count = 0;
+    };
+
+    constexpr bool entersWorld(const ContainerChangeEvent& event)
+    {
+        return event.referenceID != 0 && event.count > 0 &&
+            event.oldContainerID != 0 && event.newContainerID == 0;
+    }
+
+    // Each engine event source serializes its own callbacks. Separate queues
+    // keep those independent producers separate; only the game thread consumes
+    // copied event values and touches references or scene graphs.
+    template <class Event, std::size_t Capacity>
     class PendingEvents
     {
     public:
-        static constexpr std::size_t kCapacity = 16384;
+        static constexpr std::size_t kCapacity = Capacity;
 
-        bool push(ObjectLoadEvent event) noexcept
+        bool push(Event event) noexcept
         {
             const auto write = _write.load(std::memory_order_relaxed);
             const auto next = (write + 1) % kCapacity;
@@ -31,7 +47,7 @@ namespace vvf::world_weapon_material_visibility
             return true;
         }
 
-        bool pop(ObjectLoadEvent& event) noexcept
+        bool pop(Event& event) noexcept
         {
             const auto read = _read.load(std::memory_order_relaxed);
             if (read == _write.load(std::memory_order_acquire)) return false;
@@ -43,12 +59,15 @@ namespace vvf::world_weapon_material_visibility
         void discard() noexcept
         {
             // Consumer operation; never reset a concurrently used producer index.
-            ObjectLoadEvent event;
+            Event event;
             for (std::size_t i = 0; i < kCapacity && pop(event); ++i) {}
         }
 
     private:
-        std::array<ObjectLoadEvent, kCapacity> _events{};
+        std::array<Event, kCapacity> _events{};
         std::atomic<std::size_t> _read{ 0 }, _write{ 0 };
     };
+
+    using PendingObjectLoads = PendingEvents<ObjectLoadEvent, 16384>;
+    using PendingContainerChanges = PendingEvents<ContainerChangeEvent, 1024>;
 }

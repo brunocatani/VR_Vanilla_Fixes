@@ -245,7 +245,10 @@ namespace vvf::weapon_material_visibility
                     // absent part was installed. Keep only our existing cull.
                     if (tracked) {
                         _culled[index].seen = true;
-                        if (owned) setAppCulled(node, true);
+                        if (owned && !node->GetAppCulled()) {
+                            setAppCulled(node, true);
+                            changed = true;
+                        }
                     }
                     return true;
                 }
@@ -266,6 +269,9 @@ namespace vvf::weapon_material_visibility
                 }
                 if (decision.culled != wasCulled) {
                     setAppCulled(node, decision.culled);
+                    // A transition can reset an already tracked leaf without
+                    // replacing it. Collision consumers still need this change.
+                    changed = true;
                 }
                 if (hidden != tracked) {
                     spdlog::info( "Weapon material visibility: shape='{}' invisibleMaterial={} culled={}",

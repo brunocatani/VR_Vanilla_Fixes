@@ -32,16 +32,16 @@ int main() {
 
     {
         using namespace vvf::world_weapon_material_visibility;
-        PendingEvents pending;
+        PendingObjectLoads pending;
         ObjectLoadEvent event;
         ok &= expectFalse("empty world event queue has no work", pending.pop(event));
         // Fill and drain repeatedly to exercise wrapped slots, including a
         // unload immediately following a load for the same reference.
         for (unsigned pass = 0; pass < 3; ++pass) {
-            for (std::size_t i = 0; i + 1 < PendingEvents::kCapacity; ++i)
+            for (std::size_t i = 0; i + 1 < PendingObjectLoads::kCapacity; ++i)
                 ok &= pending.push({ static_cast<std::uint32_t>(i / 2 + 1), (i & 1) == 0 });
             ok &= expectFalse("full queue never overwrites pending unload events", pending.push({ 0xFFFF, true }));
-            for (std::size_t i = 0; i + 1 < PendingEvents::kCapacity; ++i) {
+            for (std::size_t i = 0; i + 1 < PendingObjectLoads::kCapacity; ++i) {
                 if (!pending.pop(event) || event.referenceID != i / 2 + 1 || event.loaded != ((i & 1) == 0)) {
                     ok &= expectTrue("world event order and reference identity survive wrap", false);
                     break;
@@ -54,6 +54,39 @@ int main() {
         ok &= expectFalse("pre-load reset discards old object-load events", pending.pop(event));
         ok &= pending.push({ 2, true });
         ok &= expectTrue("new session can publish after discard", pending.pop(event) && event.referenceID == 2 && event.loaded);
+    }
+
+    {
+        using namespace vvf::world_weapon_material_visibility;
+        ContainerChangeEvent drop{ 0xFF004DFF, 0x15001852, 0x14, 0, 1 };
+        ok &= expectTrue("dropping a reused reference schedules a world patch", entersWorld(drop));
+        const ContainerChangeEvent pickup{ drop.referenceID, drop.baseObjectID, 0, 0x14, 1 };
+        ok &= expectFalse("pickup does not patch a reference as loose", entersWorld(pickup));
+        auto transfer = drop;
+        transfer.newContainerID = 0x20;
+        ok &= expectFalse("container-to-container transfer is not a drop", entersWorld(transfer));
+        transfer = drop;
+        transfer.referenceID = 0;
+        ok &= expectFalse("consumption without a world reference is not a drop", entersWorld(transfer));
+        transfer = drop;
+        transfer.count = 0;
+        ok &= expectFalse("empty transition is ignored", entersWorld(transfer));
+        transfer.count = -1;
+        ok &= expectFalse("negative transfer is ignored", entersWorld(transfer));
+
+        PendingObjectLoads loads;
+        PendingContainerChanges changes;
+        ok &= loads.push({ drop.referenceID, false });
+        ok &= changes.push(pickup);
+        ok &= changes.push(drop);
+        ContainerChangeEvent copied;
+        ok &= expectTrue("pickup identity survives event handoff", changes.pop(copied) && copied.referenceID == pickup.referenceID && copied.newContainerID == 0x14);
+        ok &= expectTrue("subsequent drop survives independently of the load source", changes.pop(copied) && entersWorld(copied) && copied.baseObjectID == drop.baseObjectID);
+        ObjectLoadEvent loaded;
+        ok &= expectTrue("container events cannot consume object-load events", loads.pop(loaded) && !loaded.loaded && loaded.referenceID == drop.referenceID);
+        ok &= changes.push(drop);
+        changes.discard();
+        ok &= expectFalse("save reset discards pending drops", changes.pop(copied));
     }
 
     vvf::PatchSchedule schedule;
