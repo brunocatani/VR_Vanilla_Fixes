@@ -3,6 +3,7 @@
 #include "WeaponSceneTraversal.h"
 #include "WeaponTextureAlphaCache.h"
 #include "Log.h"
+#include "LooseWeaponTrace.h"
 
 #include "RE/Bethesda/BSGeometry.h"
 #include "RE/NetImmerse/NiNode.h"
@@ -274,6 +275,63 @@ namespace vvf::weapon_material_visibility
                 "Weapon material visibility traversal/cull capacity exhausted; unverified geometry remains visible");
         }
         return result;
+    }
+
+    void State::traceLoose(RE::NiAVObject* root, std::uint32_t referenceID, unsigned observation, bool details) const
+    {
+        std::array<bool, 512> inCurrentGraph{};
+        std::size_t geometry = 0, triangles = 0, eligibleUntracked = 0, unavailable = 0;
+        std::size_t printed = 0, omitted = 0;
+        const auto traversal = weapon_scene::visitScene(root, [&](RE::NiAVObject* node) {
+            auto* shape = node->IsTriShape();
+            if (!node->IsGeometry() && !shape) return true;
+            ++geometry;
+            triangles += shape != nullptr;
+            std::size_t index = 0;
+            while (index < _count && _culled[index].node.get() != node) ++index;
+            const bool tracked = index < _count;
+            const bool owned = tracked && _culled[index].owned;
+            if (tracked) inCurrentGraph[index] = true;
+            const bool culled = node->GetAppCulled();
+            ReadTrace trace{};
+            // readMaterial only copies metadata; unlike inspect(), it cannot
+            // enqueue DDS work or change the cache's publication revision.
+            const bool available = shape && readMaterial(shape, trace, true);
+            const bool eligible = available && trace.lighting && zeroAlphaIsInvisible(trace.alpha);
+            eligibleUntracked += eligible && !tracked;
+            unavailable += shape && !available;
+            if (details || (owned && !culled)) {
+                if (printed == loose_weapon_trace::detailLimit) { ++omitted; return true; }
+                ++printed;
+                const auto* rtti = node->GetRTTI();
+                spdlog::info(
+                    "Loose visibility geometry: ref={:08X} observation={} name='{}' node={:X} type='{}' parent={:X} triShape={} appCulled={} scale={} tracked={} owned={} available={} stage={} lighting={} material={:X} diffuse={:X} source='{}' rendererTexture='{}' alphaProperty={} alphaFlags={:04X} alphaRef={} materialAlpha={} zeroAlphaEligible={} shaderFlags={:016X}",
+                    referenceID, observation, node->name.c_str(), reinterpret_cast<std::uintptr_t>(node),
+                    rtti ? rtti->GetName() : "<none>", reinterpret_cast<std::uintptr_t>(node->parent), shape != nullptr,
+                    culled, node->local.scale, tracked, owned, available, trace.stage, trace.lighting,
+                    trace.material, trace.diffuse, trace.sourcePath, trace.path, trace.alpha.present, trace.alpha.flags,
+                    trace.alpha.threshold, trace.materialAlpha, eligible, trace.shaderFlags);
+            }
+            return true;
+        });
+        std::size_t owned = 0, ownedUnculled = 0, detached = 0;
+        for (std::size_t i = 0; i < _count; ++i) {
+            const auto& entry = _culled[i];
+            const bool culled = entry.node->GetAppCulled();
+            owned += entry.owned;
+            ownedUnculled += entry.owned && !culled;
+            detached += !inCurrentGraph[i];
+            if (!inCurrentGraph[i] && printed < loose_weapon_trace::detailLimit) {
+                ++printed;
+                spdlog::info("Loose visibility detached leaf: ref={:08X} observation={} name='{}' node={:X} parent={:X} appCulled={} owned={}",
+                    referenceID, observation, entry.node->name.c_str(), reinterpret_cast<std::uintptr_t>(entry.node.get()),
+                    reinterpret_cast<std::uintptr_t>(entry.node->parent), culled, entry.owned);
+            }
+        }
+        spdlog::info(
+            "Loose visibility audit: ref={:08X} observation={} nodes={} geometry={} triShapes={} retained={} owned={} ownedUnculled={} detached={} eligibleUntracked={} unavailable={} truncated={} detailsOmitted={}",
+            referenceID, observation, traversal.visited, geometry, triangles, _count, owned, ownedUnculled,
+            detached, eligibleUntracked, unavailable, traversal.truncated, omitted);
     }
 
     void State::clear()

@@ -6,6 +6,7 @@
 #include "WeaponTextureAlphaCache.h"
 #include "WorldWeaponVisibilityEvents.h"
 #include "Log.h"
+#include "LooseWeaponTrace.h"
 #include <RE/Bethesda/Events.h>
 #include <memory>
 
@@ -62,6 +63,7 @@ namespace vvf {
                 weapon_texture_alpha::start();
                 _installed = true;
                 spdlog::info("Object-load tracking installed; startup catch-up and event-driven material patching enabled");
+                spdlog::info("Loose visibility diagnostics: revision=1 enabled={} referenceLimit={} observationsMs=0,1000,10000", loose_weapon_trace::enabled, loose_weapon_trace::referenceLimit);
             }
             void reset()
             {
@@ -75,6 +77,7 @@ namespace vvf {
                 _equippedForm = 0;
                 _cells = {};
                 _count = _cursor = _jobs = 0;
+                _auditSlots = _auditCursor = _tracedReferences = 0;
                 _pending.discard();
                 _frames = 0;
                 _scans = _changed = _admitted = _events = _startupReferences = 0;
@@ -103,17 +106,17 @@ namespace vvf {
                 world_weapon_material_visibility::ObjectLoadEvent event;
                 for (unsigned n = 0; n < 256 && _pending.pop(event); ++n) {
                     ++_events;
-                    if (!event.loaded) { remove(event.referenceID); continue; }
+                    if (!event.loaded) { remove(event.referenceID, "object-unloaded"); continue; }
                     if (event.referenceID == 0x14) _dirty.store(true, std::memory_order_release);
                     auto* ref = RE::TESForm::GetFormByID<RE::TESObjectREFR>(event.referenceID);
-                    admit(ref, now);
+                    admit(ref, now, "object-loaded");
                 }
                 if (_cells.active) {
                     std::array<RE::NiPointer<RE::TESObjectREFR>, 256> batch;
                     std::size_t written = 0;
                     _cells.next(batch, written);
                     _startupReferences += written;
-                    for (std::size_t i = 0; i < written; ++i) admit(batch[i].get(), now);
+                    for (std::size_t i = 0; i < written; ++i) admit(batch[i].get(), now, "startup");
                     if (!_cells.active) spdlog::info("Startup discovery complete: references={} weapons={}", _startupReferences, _count);
                 }
                 updateEquipped(player, now, revision);
@@ -128,7 +131,7 @@ namespace vvf {
                     ++processed;
                     const auto ref = slot.handle.get();
                     if (!ref || ref->IsDeleted() || ref->IsDisabled() || !isWeapon(ref.get())) {
-                        remove(slot.id); continue;
+                        remove(slot.id, "reference-expired-disabled-or-deleted"); continue;
                     }
                     const RE::NiPointer<RE::NiAVObject> root{ ref->Get3D() };
                     if (!root) {
@@ -145,12 +148,28 @@ namespace vvf {
                     ++_scans;
                     if (result.changed) {
                         ++_changed;
-                        spdlog::info("Loose weapon patched: reference={:08X} weapon={:08X}", slot.id, ref->GetObjectReference()->GetFormID());
+                        spdlog::info("Loose weapon cull applied: reference={:08X} weapon={:08X}", slot.id, ref->GetObjectReference()->GetFormID());
                     }
                     slot.schedule.finish(result.texturesPending, result.materialUnavailable, now, revision);
                     if (!slot.schedule.active) --_jobs;
+                    if constexpr (loose_weapon_trace::enabled) {
+                        if (slot.trace.sampled) {
+                            slot.trace.lastPatchedRoot = reinterpret_cast<std::uintptr_t>(root.get());
+                            ++slot.trace.patchPasses;
+                            if (slot.trace.patchPasses <= 4 || (!slot.schedule.active && !slot.trace.schedule.started)) {
+                                spdlog::info("Loose visibility patch pass: ref={:08X} weapon={:08X} pass={} root={:X} changed={} texturesPending={} materialUnavailable={} jobActive={} textureRevision={}",
+                                    slot.id, ref->GetObjectReference()->GetFormID(), slot.trace.patchPasses,
+                                    slot.trace.lastPatchedRoot, result.changed, result.texturesPending, result.materialUnavailable, slot.schedule.active, revision);
+                            }
+                            if (!slot.schedule.active && !slot.trace.schedule.started) {
+                                slot.trace.schedule.arm(now);
+                                ++_auditSlots;
+                            }
+                        }
+                    }
                     if (Clock::now() >= deadline) break;
                 }
+                if constexpr (loose_weapon_trace::enabled) traceLooseModels(now);
                 if (_frames < 601) ++_frames;
                 if (_frames == 1 || _frames == 120 || _frames == 600) {
                     spdlog::info("Material runtime: frame={} loadEvents={} startupRefs={} admitted={} tracked={} scenePasses={} patched={}",
@@ -174,7 +193,7 @@ namespace vvf {
                 if (!event.opening && (name == "ExamineMenu" || name == "LoadingMenu")) _dirty.store(true, std::memory_order_release);
                 return RE::BSEventNotifyControl::kContinue;
             }
-            void admit(RE::TESObjectREFR* ref, std::uint64_t now)
+            void admit(RE::TESObjectREFR* ref, std::uint64_t now, const char* source)
             {
                 if (!isWeapon(ref) || ref->IsDeleted() || ref->IsDisabled()) return;
                 const auto handle = ref->GetHandle();
@@ -186,23 +205,69 @@ namespace vvf {
                 auto& slot = _slots[i];
                 if (slot.handle != handle) {
                     if (slot.schedule.active) --_jobs;
+                    if constexpr (loose_weapon_trace::enabled) {
+                        if (slot.trace.schedule.pending()) --_auditSlots;
+                    }
                     slot.clear();
                 }
                 slot.id = ref->GetFormID();
                 slot.handle = handle;
+                if constexpr (loose_weapon_trace::enabled) {
+                    if (!slot.trace.sampled && _tracedReferences < loose_weapon_trace::referenceLimit) {
+                        slot.trace.sampled = true;
+                        ++_tracedReferences;
+                        spdlog::info("Loose visibility admission: ref={:08X} weapon={:08X} source={} root={:X}",
+                            slot.id, ref->GetObjectReference()->GetFormID(), source, reinterpret_cast<std::uintptr_t>(ref->Get3D()));
+                    }
+                }
                 if (!slot.schedule.active) ++_jobs;
                 slot.schedule.request(now);
             }
-            void remove(std::uint32_t id)
+            void remove(std::uint32_t id, const char* reason)
             {
                 for (std::size_t i = 0; i < _count; ++i) {
                     if (_slots[i].id != id) continue;
                     if (_slots[i].schedule.active) --_jobs;
+                    if constexpr (loose_weapon_trace::enabled) {
+                        auto& slot = _slots[i];
+                        if (slot.trace.schedule.pending()) --_auditSlots;
+                        if (slot.trace.sampled) {
+                            spdlog::info("Loose visibility release: ref={:08X} reason={} lastPatchedRoot={:X} patchPasses={} observations={} restoringOwnedCulls=true",
+                                id, reason, slot.trace.lastPatchedRoot, slot.trace.patchPasses, slot.trace.schedule.next);
+                            const auto ref = slot.handle.get();
+                            const RE::NiPointer<RE::NiAVObject> root{ ref ? ref->Get3D() : nullptr };
+                            if (slot.visibility) slot.visibility->traceLoose(root.get(), id, 3, false);
+                        }
+                    }
                     _slots[i].clear();
                     --_count;
                     if (i != _count) _slots[i] = std::move(_slots[_count]);
                     _slots[_count] = {};
                     return;
+                }
+            }
+            void traceLooseModels(std::uint64_t now)
+            {
+                if (!_auditSlots || !_count) return;
+                for (std::size_t visited = 0; visited < _count; ++visited) {
+                    _auditCursor %= _count;
+                    auto& slot = _slots[_auditCursor++];
+                    auto& trace = slot.trace;
+                    if (!trace.schedule.due(now)) continue;
+                    const auto observation = static_cast<unsigned>(trace.schedule.next);
+                    trace.schedule.advance();
+                    if (!trace.schedule.pending()) --_auditSlots;
+                    const auto ref = slot.handle.get();
+                    const RE::NiPointer<RE::NiAVObject> root{ ref ? ref->Get3D() : nullptr };
+                    const auto currentRoot = reinterpret_cast<std::uintptr_t>(root.get());
+                    const bool replaced = currentRoot != trace.lastPatchedRoot;
+                    spdlog::info("Loose visibility observation: ref={:08X} observation={} elapsedMs={} referenceAlive={} lastPatchedRoot={:X} currentRoot={:X} rootReplaced={} rootName='{}' rootCulled={} rootPosition=({:.2f},{:.2f},{:.2f}) patchActive={}",
+                        slot.id, observation, now - trace.schedule.settledAt, ref != nullptr,
+                        trace.lastPatchedRoot, currentRoot, replaced, root ? root->name.c_str() : "<none>",
+                        root && root->GetAppCulled(), root ? root->world.translate.x : 0.0f,
+                        root ? root->world.translate.y : 0.0f, root ? root->world.translate.z : 0.0f, slot.schedule.active);
+                    if (slot.visibility) slot.visibility->traceLoose(root.get(), slot.id, observation, observation == 0 || replaced);
+                    return; // At most one model audit per update, then stop after observation 2.
                 }
             }
             void updateEquipped(RE::PlayerCharacter* player, std::uint64_t now, std::uint64_t revision)
@@ -263,12 +328,19 @@ namespace vvf {
                 RE::ObjectRefHandle handle;
                 std::unique_ptr<weapon_material_visibility::State> visibility;
                 PatchSchedule schedule;
+                struct Trace {
+                    bool sampled = false;
+                    unsigned patchPasses = 0;
+                    std::uintptr_t lastPatchedRoot = 0;
+                    loose_weapon_trace::Schedule schedule;
+                } trace;
                 void clear() { if (visibility) visibility->clear(); *this = {}; }
             };
             world_weapon_material_visibility::PendingEvents _pending;
             std::atomic<bool> _overflow{false}, _loading{false}, _dirty{true};
             std::array<Slot, 1024> _slots{};
             std::size_t _count = 0, _cursor = 0, _jobs = 0;
+            std::size_t _auditSlots = 0, _auditCursor = 0, _tracedReferences = 0;
             LoadedCells _cells;
             weapon_material_visibility::State _equipped;
             PatchSchedule _equippedSchedule;

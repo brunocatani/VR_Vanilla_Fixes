@@ -22,6 +22,8 @@ target_precompile_headers(VRVanillaFixes PRIVATE src/PCH.h)
 target_link_libraries(VRVanillaFixes PRIVATE CommonLibF4::CommonLibF4 Microsoft::DirectXTex ZLIB::ZLIB)
 target_compile_options(VRVanillaFixes PRIVATE /W4 /wd4715 /utf-8 /Zi /permissive- /Zc:preprocessor /MP2)
 target_link_options(VRVanillaFixes PRIVATE /INCREMENTAL:NO /DEBUG:FULL)
+option(VVF_TRACE_LOOSE_WEAPONS "Record bounded loose-weapon cull lifetime diagnostics." OFF)
+target_compile_definitions(VRVanillaFixes PRIVATE VVF_TRACE_LOOSE_WEAPONS=$<BOOL:${VVF_TRACE_LOOSE_WEAPONS}>)
 # Match ROCK's build-driven deployment; machine-specific destinations belong
 # in the ignored CMakeUserPresets.json custom-fast preset.
 option(POST_BUILD_COPY_PLUGIN "Copy VRVanillaFixes.dll and .pdb to configured mod roots after building." OFF)

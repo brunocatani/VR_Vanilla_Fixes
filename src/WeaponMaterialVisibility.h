@@ -25,6 +25,9 @@ namespace vvf::weapon_material_visibility
     {
     public:
         [[nodiscard]] UpdateResult update(std::span<RE::NiAVObject* const> roots, std::uint32_t weaponFormID, bool traceDetails = false);
+        // Diagnostic only: inspect the current graph and retained cull leaves
+        // without changing flags, patch scheduling, or the texture cache.
+        void traceLoose(RE::NiAVObject* root, std::uint32_t referenceID, unsigned observation, bool details) const;
         void clear();
 
     private:

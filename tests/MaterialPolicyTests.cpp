@@ -1,6 +1,7 @@
 #include "WeaponMaterialVisibilityPolicy.h"
 #include "WorldWeaponVisibilityEvents.h"
 #include "PatchSchedule.h"
+#include "LooseWeaponTrace.h"
 #include <cstdio>
 namespace {
 bool expectTrue(const char* label, bool value) { if (!value) std::printf("FAIL: %s\n", label); return value; }
@@ -71,5 +72,19 @@ int main() {
     ok &= expectTrue("loading material retries after readiness delay", schedule.ready(10100, 100));
     schedule.finish(false, true, 15000, 100);
     ok &= expectFalse("invalid material does not scan forever", schedule.ready(16000, 100));
+    vvf::loose_weapon_trace::Schedule audit;
+    ok &= expectFalse("unarmed diagnostic never audits a model", audit.due(100));
+    audit.arm(100);
+    ok &= expectTrue("settled model gets one initial observation", audit.due(100));
+    audit.advance();
+    ok &= expectFalse("diagnostic does not run each frame", audit.due(101));
+    ok &= expectTrue("first delayed observation becomes due", audit.due(1100));
+    audit.advance();
+    ok &= expectFalse("second observation waits until its deadline", audit.due(1101));
+    ok &= expectTrue("last delayed observation becomes due", audit.due(10100));
+    audit.advance();
+    ok &= expectFalse("diagnostic is permanently idle after its finite observations", audit.due(999999));
+    audit.arm(999999);
+    ok &= expectFalse("repeated load events cannot create endless diagnostic scans", audit.pending());
     return ok ? 0 : 1;
 }
