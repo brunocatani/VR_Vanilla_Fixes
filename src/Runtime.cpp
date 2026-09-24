@@ -52,29 +52,36 @@ namespace vvf {
             ~Runtime() override
             {
                 if (_installed) {
-                    REL::Relocation<void (*)(LoadSink*)>{ REL::Offset(0x41EEB0) }(this);
-                    REL::Relocation<void (*)(ContainerSink*)>{ REL::Offset(0x41D910) }(this);
+                    if (_settings.weaponMaterialVisibility) {
+                        REL::Relocation<void (*)(LoadSink*)>{ REL::Offset(0x41EEB0) }(this);
+                        REL::Relocation<void (*)(ContainerSink*)>{ REL::Offset(0x41D910) }(this);
+                    }
                     if (auto* ui = RE::UI::GetSingleton()) ui->UnregisterSink<RE::MenuOpenCloseEvent>(this);
                 }
                 reset();
                 weapon_texture_alpha::stop();
             }
-            void install()
+            void install(const Settings& settings)
             {
-                // 14041EE80/14041EEB0 obtain 14042B8D0 then register/unregister.
-                REL::Relocation<void (*)(LoadSink*)>{ REL::Offset(0x41EE80) }(this);
-                // Container registration/unregistration 14041D8E0/14041D910
-                // share source 14042ABB0. Drops bypass object-load events when
-                // reusing an inventory reference, but 1403E2770 always sends
-                // the dropped reference through SendContainerChangedEvent.
-                REL::Relocation<void (*)(ContainerSink*)>{ REL::Offset(0x41D8E0) }(this);
+                _settings = settings;
+                if (_settings.weaponMaterialVisibility) {
+                    // 14041EE80/14041EEB0 obtain 14042B8D0 then register/unregister.
+                    REL::Relocation<void (*)(LoadSink*)>{ REL::Offset(0x41EE80) }(this);
+                    // Container registration/unregistration 14041D8E0/14041D910
+                    // share source 14042ABB0. Drops bypass object-load events when
+                    // reusing an inventory reference, but 1403E2770 always sends
+                    // the dropped reference through SendContainerChangedEvent.
+                    REL::Relocation<void (*)(ContainerSink*)>{ REL::Offset(0x41D8E0) }(this);
+                    weapon_texture_alpha::start();
+                    spdlog::info("Object-load and inventory-transition tracking installed; startup catch-up and event-driven material patching enabled");
+                    spdlog::info("Material culling revision=2: native visibility setter with parent geometry invalidation");
+                    spdlog::info("Loose visibility diagnostics: revision=1 enabled={} referenceLimit={} observationsMs=0,1000,10000", loose_weapon_trace::enabled, loose_weapon_trace::referenceLimit);
+                }
+                // Both features avoid live engine data while a save is loading.
                 if (auto* ui = RE::UI::GetSingleton()) ui->RegisterSink<RE::MenuOpenCloseEvent>(this);
-                weapon_texture_alpha::start();
                 _installed = true;
-                spdlog::info("Object-load and inventory-transition tracking installed; startup catch-up and event-driven material patching enabled");
-                spdlog::info("Material culling revision=2: native visibility setter with parent geometry invalidation");
-                spdlog::info("Recoil recovery: equipped-player zero springs corrected to 150; nonzero values preserved");
-                spdlog::info("Loose visibility diagnostics: revision=1 enabled={} referenceLimit={} observationsMs=0,1000,10000", loose_weapon_trace::enabled, loose_weapon_trace::referenceLimit);
+                if (_settings.recoilRecovery)
+                    spdlog::info("Recoil recovery: equipped-player zero springs corrected to 150; nonzero values preserved");
             }
             void reset()
             {
@@ -98,17 +105,19 @@ namespace vvf {
             }
             void begin()
             {
+                if (!_installed) return;
                 _active = true;
-                _startup = true;
+                _startup = _settings.weaponMaterialVisibility;
                 _dirty.store(true, std::memory_order_release);
-                spdlog::info("New session: startup weapon patch scheduled");
+                if (_startup) spdlog::info("New session: startup weapon patch scheduled");
             }
             void update()
             {
                 if (!_installed || !_active || _loading.load(std::memory_order_acquire)) return;
                 auto* player = RE::PlayerCharacter::GetSingleton();
                 if (!player || !player->Get3D() || !player->GetParentCell()) return;
-                recoil_recovery::repairEquippedWeapon(player);
+                if (_settings.recoilRecovery) recoil_recovery::repairEquippedWeapon(player);
+                if (!_settings.weaponMaterialVisibility) return;
                 const auto now = GetTickCount64();
                 const auto revision = weapon_texture_alpha::revision();
                 if (_startup) { _cells.capture(); _startup = false; }
@@ -403,16 +412,19 @@ namespace vvf {
             std::uint32_t _equippedForm = 0;
             unsigned _frames = 0;
             bool _installed = false, _active = false, _startup = false;
+            Settings _settings;
         };
         Runtime& runtime() { static Runtime value; return value; }
     }
-    bool install()
+    bool install(const Settings& settings)
     {
         // Construct engine sources before our sink, for reverse exit order.
-        (void)REL::Relocation<RE::BSTEventSource<LoadEvent>* (*)()>{ REL::Offset(0x42B8D0) }();
-        (void)REL::Relocation<RE::BSTEventSource<ContainerEvent>* (*)()>{ REL::Offset(0x42ABB0) }();
+        if (settings.weaponMaterialVisibility) {
+            (void)REL::Relocation<RE::BSTEventSource<LoadEvent>* (*)()>{ REL::Offset(0x42B8D0) }();
+            (void)REL::Relocation<RE::BSTEventSource<ContainerEvent>* (*)()>{ REL::Offset(0x42ABB0) }();
+        }
         if (!RE::UI::GetSingleton()) return false;
-        runtime().install();
+        runtime().install(settings);
         return true;
     }
     void beginSession() { runtime().begin(); }

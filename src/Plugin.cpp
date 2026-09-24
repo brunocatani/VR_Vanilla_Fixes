@@ -41,9 +41,15 @@ namespace {
     {
         try {
             switch (message->type) {
-            case F4SE::MessagingInterface::kGameLoaded:
-                if (!vvf::install() || !installPump()) spdlog::error("VR Vanilla Fixes initialization failed");
+            case F4SE::MessagingInterface::kGameLoaded: {
+                const auto settings = vvf::loadSettings();
+                if (!settings.weaponMaterialVisibility && !settings.recoilRecovery) {
+                    spdlog::info("Both fixes disabled; no update hooks or feature workers installed");
+                    break;
+                }
+                if (!vvf::install(settings) || !installPump()) spdlog::error("VR Vanilla Fixes initialization failed");
                 break;
+            }
             case F4SE::MessagingInterface::kPreLoadGame: vvf::endSession(); break;
             case F4SE::MessagingInterface::kPostLoadGame:
             case F4SE::MessagingInterface::kNewGame: vvf::beginSession(); break;
