@@ -63,6 +63,7 @@ namespace vvf {
                 weapon_texture_alpha::start();
                 _installed = true;
                 spdlog::info("Object-load tracking installed; startup catch-up and event-driven material patching enabled");
+                spdlog::info("Material culling revision=2: native visibility setter with parent geometry invalidation");
                 spdlog::info("Loose visibility diagnostics: revision=1 enabled={} referenceLimit={} observationsMs=0,1000,10000", loose_weapon_trace::enabled, loose_weapon_trace::referenceLimit);
             }
             void reset()

@@ -8,6 +8,7 @@
 #include "RE/Bethesda/BSGeometry.h"
 #include "RE/NetImmerse/NiNode.h"
 #include "RE/NetImmerse/NiTexture.h"
+#include "REL/Relocation.h"
 
 #include <cstdint>
 #include <cstring>
@@ -17,6 +18,20 @@ namespace vvf::weapon_material_visibility
 {
     namespace
     {
+        void setAppCulled(RE::NiAVObject* node, bool culled)
+        {
+            // VR 141C23380 changes bit 0 at +108, then marks bit 29 on the
+            // leaf and its +28 parent chain. BSFadeNode update paths at
+            // 1427A8D1C/1427A8DE0 consume that bit to rebuild their geometry
+            // arrays (1427A9840); writing bit 0 alone leaves loose models in
+            // those cached render lists. Restoration needs the same notification.
+            // BSTriShape and BSGeometry both use this function at vslot 30
+            // (142E5A238 / 142E597E8). The shared header declares slot 2D,
+            // so call the verified VR implementation rather than that declaration.
+            static REL::Relocation<void (*)(RE::NiAVObject*, bool)> setCull{ REL::Offset(0x1C23380) };
+            setCull(node, culled);
+        }
+
         struct ReadTrace
         {
             std::uintptr_t properties[2]{};
@@ -230,7 +245,7 @@ namespace vvf::weapon_material_visibility
                     // absent part was installed. Keep only our existing cull.
                     if (tracked) {
                         _culled[index].seen = true;
-                        if (owned) node->flags.flags |= 1ull;
+                        if (owned) setAppCulled(node, true);
                     }
                     return true;
                 }
@@ -250,8 +265,7 @@ namespace vvf::weapon_material_visibility
                     _culled[index].owned = decision.owned;
                 }
                 if (decision.culled != wasCulled) {
-                    if (decision.culled) node->flags.flags |= 1ull;
-                    else node->flags.flags &= ~1ull;
+                    setAppCulled(node, decision.culled);
                 }
                 if (hidden != tracked) {
                     spdlog::info( "Weapon material visibility: shape='{}' invisibleMaterial={} culled={}",
@@ -265,7 +279,7 @@ namespace vvf::weapon_material_visibility
             if (_culled[i].seen) { ++i; continue; }
             // Detached graphs remain alive through our reference until this
             // exact flag is restored; no transient raw pointer survives a frame.
-            if (_culled[i].owned) _culled[i].node->flags.flags &= ~1ull;
+            if (_culled[i].owned) setAppCulled(_culled[i].node.get(), false);
             changed = true;
             _culled[i] = std::move(_culled[--_count]);
             _culled[_count] = {};
@@ -305,10 +319,10 @@ namespace vvf::weapon_material_visibility
                 ++printed;
                 const auto* rtti = node->GetRTTI();
                 spdlog::info(
-                    "Loose visibility geometry: ref={:08X} observation={} name='{}' node={:X} type='{}' parent={:X} triShape={} appCulled={} scale={} tracked={} owned={} available={} stage={} lighting={} material={:X} diffuse={:X} source='{}' rendererTexture='{}' alphaProperty={} alphaFlags={:04X} alphaRef={} materialAlpha={} zeroAlphaEligible={} shaderFlags={:016X}",
+                    "Loose visibility geometry: ref={:08X} observation={} name='{}' node={:X} type='{}' parent={:X} triShape={} appCulled={} nodeFlags={:016X} scale={} tracked={} owned={} available={} stage={} lighting={} material={:X} diffuse={:X} source='{}' rendererTexture='{}' alphaProperty={} alphaFlags={:04X} alphaRef={} materialAlpha={} zeroAlphaEligible={} shaderFlags={:016X}",
                     referenceID, observation, node->name.c_str(), reinterpret_cast<std::uintptr_t>(node),
                     rtti ? rtti->GetName() : "<none>", reinterpret_cast<std::uintptr_t>(node->parent), shape != nullptr,
-                    culled, node->local.scale, tracked, owned, available, trace.stage, trace.lighting,
+                    culled, node->GetFlags(), node->local.scale, tracked, owned, available, trace.stage, trace.lighting,
                     trace.material, trace.diffuse, trace.sourcePath, trace.path, trace.alpha.present, trace.alpha.flags,
                     trace.alpha.threshold, trace.materialAlpha, eligible, trace.shaderFlags);
             }
@@ -337,7 +351,7 @@ namespace vvf::weapon_material_visibility
     void State::clear()
     {
         for (std::size_t i = 0; i < _count; ++i) {
-            if (_culled[i].owned) _culled[i].node->flags.flags &= ~1ull;
+            if (_culled[i].owned) setAppCulled(_culled[i].node.get(), false);
             _culled[i] = {};
         }
         _count = 0;
