@@ -6,11 +6,13 @@
 #include <array>
 #include <cstdint>
 #include <span>
+#include <VRVanillaFixes/WeaponScenes.h>
 
 namespace RE { class BSTriShape; }
 
 namespace vvf::weapon_material_visibility
 {
+    [[nodiscard]] api::SceneResult prepareDisplay(RE::NiAVObject* root);
     struct UpdateResult
     {
         bool changed = false;

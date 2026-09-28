@@ -5,7 +5,8 @@
 
 namespace vvf::weapon_texture_alpha
 {
-    // One game-thread owner, started/stopped with this plugin's runtime. The worker
+    // Started/stopped with the game-thread runtime. Display owners may query;
+    // admission uses a nonblocking try-lock and returns Retry on contention. The worker
     // owns its resource streams and DDS buffers; only copied paths and atomic
     // results cross threads. No scene/material/texture pointers leave the frame.
     void start();

@@ -11,7 +11,8 @@ namespace vvf::texture_alpha
         Pending,
         Transparent,
         Visible,
-        Unavailable
+        Unavailable,
+        Retry  // Nonblocking cache admission was busy; no texture verdict yet.
     };
 
     // CPU-only DDS inspection. Every texel of every mip must have exactly zero

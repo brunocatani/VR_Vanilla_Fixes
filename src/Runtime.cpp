@@ -8,6 +8,7 @@
 #include "WorldWeaponVisibilityEvents.h"
 #include "Log.h"
 #include "LooseWeaponTrace.h"
+#include "ReferenceChanges.h"
 #include <RE/Bethesda/Events.h>
 #include <memory>
 
@@ -51,6 +52,7 @@ namespace vvf {
         public:
             ~Runtime() override
             {
+                _prepareScenes.store(false, std::memory_order_release);
                 if (_installed) {
                     if (_settings.weaponMaterialVisibility) {
                         REL::Relocation<void (*)(LoadSink*)>{ REL::Offset(0x41EEB0) }(this);
@@ -73,6 +75,7 @@ namespace vvf {
                     // the dropped reference through SendContainerChangedEvent.
                     REL::Relocation<void (*)(ContainerSink*)>{ REL::Offset(0x41D8E0) }(this);
                     weapon_texture_alpha::start();
+                    _prepareScenes.store(true, std::memory_order_release);
                     spdlog::info("Object-load and inventory-transition tracking installed; startup catch-up and event-driven material patching enabled");
                     spdlog::info("Material culling revision=2: native visibility setter with parent geometry invalidation");
                     spdlog::info("Loose visibility diagnostics: revision=1 enabled={} referenceLimit={} observationsMs=0,1000,10000", loose_weapon_trace::enabled, loose_weapon_trace::referenceLimit);
@@ -85,6 +88,7 @@ namespace vvf {
             }
             void reset()
             {
+                _acceptScenes.store(false, std::memory_order_release);
                 _active = false;
                 for (std::size_t i = 0; i < _count; ++i) _slots[i].clear();
                 _equipped.clear();
@@ -99,6 +103,7 @@ namespace vvf {
                 _auditSlots = _auditCursor = _tracedReferences = 0;
                 _pending.discard();
                 _containerChanges.discard();
+                _referenceChanges.drain([](std::uint32_t) {});
                 _frames = 0;
                 _scans = _changed = _admitted = _events = _startupReferences = 0;
                 _containerEvents = _worldDrops = 0;
@@ -107,6 +112,7 @@ namespace vvf {
             {
                 if (!_installed) return;
                 _active = true;
+                _acceptScenes.store(_settings.weaponMaterialVisibility, std::memory_order_release);
                 _startup = _settings.weaponMaterialVisibility;
                 _dirty.store(true, std::memory_order_release);
                 if (_startup) spdlog::info("New session: startup weapon patch scheduled");
@@ -153,6 +159,16 @@ namespace vvf {
                     // Missing 3D waits in the existing bounded patch job.
                     admit(ref, now, "inventory-drop", true);
                 }
+                // Explicit restoration wins over older queued unload notices.
+                // Resolve the current state, never the consumer's old pointer.
+                _referenceChanges.drain([&](std::uint32_t id) {
+                    auto* ref = RE::TESForm::GetFormByID<RE::TESObjectREFR>(id);
+                    if (!isWeapon(ref)) return;
+                    spdlog::info("Consumer weapon model transition: ref={:08X} weapon={:08X} disabled={} root={:X}",
+                        id, ref->GetObjectReference()->GetFormID(), ref->IsDisabled(),
+                        reinterpret_cast<std::uintptr_t>(ref->Get3D()));
+                    admit(ref, now, "consumer-model", true);
+                });
                 if (_cells.active) {
                     std::array<RE::NiPointer<RE::TESObjectREFR>, 256> batch;
                     std::size_t written = 0;
@@ -217,6 +233,13 @@ namespace vvf {
                     spdlog::info("Material runtime: frame={} loadEvents={} containerEvents={} drops={} startupRefs={} admitted={} tracked={} scenePasses={} patched={}",
                         _frames, _events, _containerEvents, _worldDrops, _startupReferences, _admitted, _count, _scans, _changed);
                 }
+            }
+
+            bool acceptsScenes() const noexcept { return _prepareScenes.load(std::memory_order_acquire); }
+            void referenceChanged(std::uint32_t reference) noexcept
+            {
+                if (_acceptScenes.load(std::memory_order_acquire) && !_referenceChanges.push(reference))
+                    _overflow.store(true, std::memory_order_release);
             }
 
         private:
@@ -398,6 +421,9 @@ namespace vvf {
             };
             world_weapon_material_visibility::PendingObjectLoads _pending;
             world_weapon_material_visibility::PendingContainerChanges _containerChanges;
+            ReferenceChanges _referenceChanges;
+            std::atomic<bool> _acceptScenes{false};
+            std::atomic<bool> _prepareScenes{false};
             std::atomic<bool> _overflow{false}, _loading{false}, _dirty{true};
             std::array<Slot, 1024> _slots{};
             std::size_t _count = 0, _cursor = 0, _jobs = 0;
@@ -429,6 +455,18 @@ namespace vvf {
     }
     void beginSession() { runtime().begin(); }
     void endSession() { runtime().reset(); }
+    bool acceptsWeaponScenes() noexcept { return runtime().acceptsScenes(); }
+    api::SceneResult prepareWeaponDisplay(void* root) noexcept
+    {
+        if (!acceptsWeaponScenes()) return {api::SceneStatus::Disabled};
+        try {
+            return weapon_material_visibility::prepareDisplay(static_cast<RE::NiAVObject*>(root));
+        } catch (...) {
+            VVF_SAMPLE_WARN("Consumer weapon display preparation failed");
+            return {};
+        }
+    }
+    void referenceChanged(std::uint32_t reference) noexcept { runtime().referenceChanged(reference); }
     void update() noexcept
     {
         try { runtime().update(); }

@@ -4,6 +4,7 @@
 #include "WeaponTextureAlphaCache.h"
 #include "Log.h"
 #include "LooseWeaponTrace.h"
+#include "WeaponDisplayCulling.h"
 
 #include "RE/Bethesda/BSGeometry.h"
 #include "RE/NetImmerse/NiNode.h"
@@ -159,13 +160,6 @@ namespace vvf::weapon_material_visibility
             }
         }
 
-        struct MaterialRead
-        {
-            bool hidden;
-            bool available;
-            bool pending = false;
-        };
-
         MaterialRead inspect(const RE::BSTriShape* shape, ReadTrace* trace = nullptr)
         {
             ReadTrace local{};
@@ -180,6 +174,7 @@ namespace vvf::weapon_material_visibility
             if (!data.lighting || !zeroAlphaIsInvisible(data.alpha)) return { false, true };
             if (data.materialAlpha == 0.0f) return { true, true };
             data.coverage = weapon_texture_alpha::query(data.sourcePath);
+            if (data.coverage == texture_alpha::Result::Retry) return {false, false};
             return { data.coverage == texture_alpha::Result::Transparent, true, data.coverage == texture_alpha::Result::Pending };
         }
     }
@@ -352,6 +347,12 @@ namespace vvf::weapon_material_visibility
             "Loose visibility audit: ref={:08X} observation={} nodes={} geometry={} triShapes={} retained={} owned={} ownedUnculled={} detached={} eligibleUntracked={} unavailable={} truncated={} detailsOmitted={}",
             referenceID, observation, traversal.visited, geometry, triangles, _count, owned, ownedUnculled,
             detached, eligibleUntracked, unavailable, traversal.truncated, omitted);
+    }
+
+    api::SceneResult prepareDisplay(RE::NiAVObject* root)
+    {
+        return prepareDisplay(root, [](const RE::BSTriShape* shape) { return inspect(shape); },
+            [](RE::NiAVObject* node) { setAppCulled(node, true); });
     }
 
     void State::clear()
