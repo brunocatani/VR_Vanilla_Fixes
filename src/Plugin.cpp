@@ -1,4 +1,5 @@
 #include "Runtime.h"
+#include "WorkbenchVisibility.h"
 #include <spdlog/sinks/basic_file_sink.h>
 #include <ShlObj.h>
 
@@ -48,6 +49,7 @@ namespace {
                     break;
                 }
                 if (!vvf::install(settings) || !installPump()) spdlog::error("VR Vanilla Fixes initialization failed");
+                else if (settings.weaponMaterialVisibility) (void)vvf::workbench::install();
                 break;
             }
             case F4SE::MessagingInterface::kPreLoadGame: vvf::endSession(); break;
