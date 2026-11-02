@@ -1,7 +1,6 @@
 #include "RecoilRecovery.h"
 #include "Log.h"
 
-#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -13,25 +12,14 @@ namespace vvf::recoil_recovery
 {
     namespace
     {
-        // Keep native memory faults inside this boundary. Check the complete
-        // range before copying, including page permissions for the one write.
+        // Keep native memory faults inside this boundary. SEH alone guards the
+        // copy: this runs every frame, and a VirtualQuery per read is a kernel
+        // call that costs more than the work. A faulting copy returns false.
         bool copyNative(const void* source, void* target, std::size_t size, bool writing = false)
         {
             const auto begin = reinterpret_cast<std::uintptr_t>(writing ? target : source);
             const auto end = begin + size;
             if (!source || !target || !size || begin <= 0x10000 || end < begin) return false;
-            for (auto address = begin; address < end;) {
-                MEMORY_BASIC_INFORMATION page{};
-                if (!VirtualQuery(reinterpret_cast<const void*>(address), &page, sizeof(page)) ||
-                    page.State != MEM_COMMIT || (page.Protect & (PAGE_GUARD | PAGE_NOACCESS))) return false;
-                const auto protection = page.Protect & 0xFF;
-                const bool writable = protection == PAGE_READWRITE || protection == PAGE_WRITECOPY ||
-                    protection == PAGE_EXECUTE_READWRITE || protection == PAGE_EXECUTE_WRITECOPY;
-                if (!writable && (writing || (protection != PAGE_READONLY && protection != PAGE_EXECUTE_READ))) return false;
-                const auto pageEnd = reinterpret_cast<std::uintptr_t>(page.BaseAddress) + page.RegionSize;
-                if (pageEnd <= address) return false;
-                address = (std::min)(pageEnd, end);
-            }
             __try {
                 std::memcpy(target, source, size);
                 return true;
