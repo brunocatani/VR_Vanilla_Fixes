@@ -94,8 +94,8 @@ namespace vvf::weapon_texture_alpha
             std::thread _worker;
         };
 
-        // Lifetime is explicit: Runtime initialization/shutdown, on the game
-        // thread. A stop joins the worker before resource service ownership ends.
+        // Started once by Runtime on the game thread and kept until the process ends. Process exit
+        // has already ended the worker when this is destroyed, so the join returns at once.
         std::unique_ptr<Cache> s_cache;
     }
 
@@ -112,7 +112,6 @@ namespace vvf::weapon_texture_alpha
         }
     }
 
-    void stop() { const std::lock_guard lock(s_access); s_cache.reset(); }
     std::uint64_t revision() { return s_completed.load(std::memory_order_acquire); }
 
     Result query(std::string_view sourcePath)

@@ -73,7 +73,6 @@ namespace vvf::workbench {
         // numeric only; the current scene and our culled leaves have strong refs.
         class Preview {
         public:
-            ~Preview() { clear(); }
             void clear()
             {
                 _visibility.clear();
@@ -123,7 +122,8 @@ namespace vvf::workbench {
             weapon_material_visibility::State _visibility;
             PreviewSchedule _schedule;
         };
-        Preview& preview() { static Preview value; return value; }
+        // Never destroyed: an engine object released in DLL detach raises R6025 during ExitProcess.
+        Preview& preview() { static auto* value = new Preview; return *value; }
 
         void updateHook(void* manager) noexcept
         {

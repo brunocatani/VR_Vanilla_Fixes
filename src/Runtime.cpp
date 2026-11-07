@@ -50,19 +50,6 @@ namespace vvf {
         class Runtime final : public LoadSink, public ContainerSink, public RE::BSTEventSink<RE::MenuOpenCloseEvent>
         {
         public:
-            ~Runtime() override
-            {
-                _prepareScenes.store(false, std::memory_order_release);
-                if (_installed) {
-                    if (_settings.weaponMaterialVisibility) {
-                        REL::Relocation<void (*)(LoadSink*)>{ REL::Offset(0x41EEB0) }(this);
-                        REL::Relocation<void (*)(ContainerSink*)>{ REL::Offset(0x41D910) }(this);
-                    }
-                    if (auto* ui = RE::UI::GetSingleton()) ui->UnregisterSink<RE::MenuOpenCloseEvent>(this);
-                }
-                reset();
-                weapon_texture_alpha::stop();
-            }
             void install(const Settings& settings)
             {
                 _settings = settings;
@@ -440,15 +427,14 @@ namespace vvf {
             bool _installed = false, _active = false, _startup = false;
             Settings _settings;
         };
-        Runtime& runtime() { static Runtime value; return value; }
+        // Lives until the process ends and is never destroyed. It holds engine references and event
+        // registrations, and static destruction runs in DLL detach, after the engine has shut down:
+        // releasing them there called into torn-down engine objects and raised R6025 during
+        // ExitProcess, where the box cannot be killed. Sessions end through endSession().
+        Runtime& runtime() { static auto* value = new Runtime; return *value; }
     }
     bool install(const Settings& settings)
     {
-        // Construct engine sources before our sink, for reverse exit order.
-        if (settings.weaponMaterialVisibility) {
-            (void)REL::Relocation<RE::BSTEventSource<LoadEvent>* (*)()>{ REL::Offset(0x42B8D0) }();
-            (void)REL::Relocation<RE::BSTEventSource<ContainerEvent>* (*)()>{ REL::Offset(0x42ABB0) }();
-        }
         if (!RE::UI::GetSingleton()) return false;
         runtime().install(settings);
         return true;
