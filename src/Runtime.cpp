@@ -47,6 +47,19 @@ namespace vvf {
             } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
         }
 
+        // Identity of the roots and their immediate children, to spot a changed composition cheaply.
+        std::uint64_t sceneKey(std::uint64_t key, std::span<RE::NiAVObject* const> roots)
+        {
+            for (auto* root : roots) {
+                key = (key ^ reinterpret_cast<std::uintptr_t>(root)) * 1099511628211ull;
+                if (auto* node = root ? root->IsNode() : nullptr) {
+                    const auto end = (std::min)(std::size_t{32}, static_cast<std::size_t>(node->children.capacity()));
+                    for (std::size_t i = 0; i < end; ++i) key = (key ^ reinterpret_cast<std::uintptr_t>(node->children[static_cast<std::uint16_t>(i)].get())) * 1099511628211ull;
+                }
+            }
+            return key;
+        }
+
         class Runtime final : public LoadSink, public ContainerSink, public RE::BSTEventSink<RE::MenuOpenCloseEvent>
         {
         public:
@@ -80,6 +93,12 @@ namespace vvf {
                 for (std::size_t i = 0; i < _count; ++i) _slots[i].clear();
                 _equipped.clear();
                 _equippedSchedule = {};
+                _secondEquipped.clear();
+                _secondSchedule = {};
+                _secondAttachment.reset();
+                _secondKey = _secondLookupAt = 0;
+                _secondInstance = 0;
+                _secondForm = 0;
                 _weapon.reset();
                 _firstPerson.reset();
                 _equippedKey = 0;
@@ -345,8 +364,15 @@ namespace vvf {
                 const auto form = base && base->Is(RE::ENUM_FORM_ID::kWEAP) ? base->GetFormID() : 0;
                 const auto instance = form ? reinterpret_cast<std::uintptr_t>(process->equippedItems[0].item.instanceData.get()) : 0;
                 const bool dirty = _dirty.exchange(false, std::memory_order_acq_rel);
-                if (dirty || _firstPerson.get() != player->firstPerson3D.get() || form != _equippedForm || instance != _equippedInstance) {
-                    _firstPerson = player->firstPerson3D;
+                const bool sceneChanged = _firstPerson.get() != player->firstPerson3D.get();
+                if (sceneChanged) _firstPerson = player->firstPerson3D;
+                {
+                    const auto* secondBase = process && process->equippedItems.size() > 1 ? process->equippedItems[1].item.object : nullptr;
+                    const auto secondForm = secondBase && secondBase->Is(RE::ENUM_FORM_ID::kWEAP) ? secondBase->GetFormID() : 0;
+                    const auto secondInstance = secondForm ? reinterpret_cast<std::uintptr_t>(process->equippedItems[1].item.instanceData.get()) : 0;
+                    updateSecondEquipped(secondForm, secondInstance, dirty || sceneChanged, now, revision);
+                }
+                if (dirty || sceneChanged || form != _equippedForm || instance != _equippedInstance) {
                     _weapon.reset();
                     // One bounded name lookup when the equipped graph changes.
                     weapon_scene::visitScene(_firstPerson.get(), [&](RE::NiAVObject* node) {
@@ -367,14 +393,7 @@ namespace vvf {
                     VVF_SAMPLE_WARN("Equipped weapon roots unavailable: stage={}", stage);
                     return;
                 }
-                std::uint64_t key = form;
-                for (auto* root : roots) {
-                    key = (key ^ reinterpret_cast<std::uintptr_t>(root)) * 1099511628211ull;
-                    if (auto* node = root ? root->IsNode() : nullptr) {
-                        const auto end = (std::min)(std::size_t{32}, static_cast<std::size_t>(node->children.capacity()));
-                        for (std::size_t i = 0; i < end; ++i) key = (key ^ reinterpret_cast<std::uintptr_t>(node->children[static_cast<std::uint16_t>(i)].get())) * 1099511628211ull;
-                    }
-                }
+                const auto key = sceneKey(form, roots);
                 if (key != _equippedKey) { _equippedKey = key; _equippedSchedule.request(now); }
                 if (!form) {
                     _equipped.clear();
@@ -390,6 +409,44 @@ namespace vvf {
                     spdlog::info("Equipped weapon patched: weapon={:08X}", form);
                     // Versioned event contract: 0x56564601, no payload, game
                     // thread. Optional collision consumers refresh their cache.
+                    F4SE::GetMessagingInterface()->Dispatch(0x56564601, nullptr, 0, nullptr);
+                }
+            }
+            // A second weapon, held through equipped index 1, has its own model under the first-person
+            // WeaponLeft node, outside the primary roots. It gets the same material rule on its own schedule.
+            void updateSecondEquipped(std::uint32_t form, std::uintptr_t instance, bool refresh, std::uint64_t now, std::uint64_t revision)
+            {
+                if (refresh || form != _secondForm || instance != _secondInstance) {
+                    _secondAttachment.reset();
+                    _secondLookupAt = 0;
+                    _secondForm = form;
+                    _secondInstance = instance;
+                    _secondSchedule.request(now);
+                }
+                if (!form) {
+                    _secondEquipped.clear();
+                    _secondSchedule = {};
+                    return;
+                }
+                // A bounded name lookup, retried once a second until the node exists.
+                if (!_secondAttachment && now >= _secondLookupAt) {
+                    _secondLookupAt = now + 1000;
+                    weapon_scene::visitScene(_firstPerson.get(), [&](RE::NiAVObject* node) {
+                        if (node->name == "WeaponLeft") { _secondAttachment.reset(node); return false; }
+                        return true;
+                    });
+                }
+                if (!_secondAttachment) return;
+                const std::array<RE::NiAVObject*, 1> roots{ _secondAttachment.get() };
+                const auto key = sceneKey(form, roots);
+                if (key != _secondKey) { _secondKey = key; _secondSchedule.request(now); }
+                if (!_secondSchedule.ready(now, revision)) return;
+                const auto result = _secondEquipped.update(roots, form);
+                ++_scans;
+                _secondSchedule.finish(result.texturesPending, result.materialUnavailable, now, revision);
+                if (result.changed) {
+                    ++_changed;
+                    spdlog::info("Second equipped weapon patched: weapon={:08X}", form);
                     F4SE::GetMessagingInterface()->Dispatch(0x56564601, nullptr, 0, nullptr);
                 }
             }
@@ -418,6 +475,12 @@ namespace vvf {
             LoadedCells _cells;
             weapon_material_visibility::State _equipped;
             PatchSchedule _equippedSchedule;
+            weapon_material_visibility::State _secondEquipped;
+            PatchSchedule _secondSchedule;
+            RE::NiPointer<RE::NiAVObject> _secondAttachment;
+            std::uint64_t _secondKey = 0, _secondLookupAt = 0;
+            std::uintptr_t _secondInstance = 0;
+            std::uint32_t _secondForm = 0;
             RE::NiPointer<RE::NiAVObject> _firstPerson, _weapon;
             std::uint64_t _equippedKey = 0, _scans = 0, _changed = 0, _admitted = 0, _events = 0, _startupReferences = 0;
             std::uint64_t _containerEvents = 0, _worldDrops = 0;
