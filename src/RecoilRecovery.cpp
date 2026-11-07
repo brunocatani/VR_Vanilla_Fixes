@@ -126,9 +126,11 @@ namespace vvf::recoil_recovery
         // Every equipped gun owns its aim model copy: E526A0 takes the slot index
         // and ECC740 reads that slot's EquippedWeaponData+20. A second weapon held
         // in slot 1 fires through its own copy, so its recovery needs the same fix.
-        const auto count = (std::min)(static_cast<std::size_t>(process->equippedItems.size()), kSlots);
-        for (std::size_t slot = 0; slot < count; ++slot) {
-            repairSlot(player, std::addressof(process->equippedItems[static_cast<std::uint32_t>(slot)]), slot);
+        // The list is not ordered by hand, so each entry's own index names its slot.
+        if (process->equippedItems.size() > 32) return;
+        for (auto& entry : process->equippedItems) {
+            const std::size_t slot = entry.equipIndex.index;
+            if (slot < kSlots) repairSlot(player, std::addressof(entry), slot);
         }
     }
 }

@@ -10,6 +10,7 @@
 #include "LooseWeaponTrace.h"
 #include "ReferenceChanges.h"
 #include <RE/Bethesda/Events.h>
+#include <cstdio>
 #include <memory>
 
 namespace vvf {
@@ -45,6 +46,23 @@ namespace vvf {
                 stage = 0;
                 return true;
             } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+        }
+
+        // The equipped list is not ordered by hand: each entry carries its own index, and a second weapon
+        // left alone can be the list's only entry while still holding index 1.
+        template <class Process>
+        const RE::EquippedItem* equippedAt(Process* process, std::uint32_t index)
+        {
+            if (!process || process->equippedItems.size() > 32) return nullptr;
+            for (const auto& entry : process->equippedItems) {
+                if (entry.equipIndex.index == index) return std::addressof(entry);
+            }
+            return nullptr;
+        }
+        std::uint32_t weaponForm(const RE::EquippedItem* item)
+        {
+            const auto* base = item ? item->item.object : nullptr;
+            return base && base->Is(RE::ENUM_FORM_ID::kWEAP) ? base->GetFormID() : 0;
         }
 
         // Identity of the roots and their immediate children, to spot a changed composition cheaply.
@@ -95,7 +113,7 @@ namespace vvf {
                 _equippedSchedule = {};
                 _secondEquipped.clear();
                 _secondSchedule = {};
-                _secondAttachment.reset();
+                _secondModel.reset();
                 _secondKey = _secondLookupAt = 0;
                 _secondInstance = 0;
                 _secondForm = 0;
@@ -360,16 +378,16 @@ namespace vvf {
             void updateEquipped(RE::PlayerCharacter* player, std::uint64_t now, std::uint64_t revision)
             {
                 auto* process = player->currentProcess ? player->currentProcess->middleHigh : nullptr;
-                const auto* base = process && !process->equippedItems.empty() ? process->equippedItems[0].item.object : nullptr;
-                const auto form = base && base->Is(RE::ENUM_FORM_ID::kWEAP) ? base->GetFormID() : 0;
-                const auto instance = form ? reinterpret_cast<std::uintptr_t>(process->equippedItems[0].item.instanceData.get()) : 0;
+                const auto* item = equippedAt(process, 0);
+                const auto form = weaponForm(item);
+                const auto instance = form ? reinterpret_cast<std::uintptr_t>(item->item.instanceData.get()) : 0;
                 const bool dirty = _dirty.exchange(false, std::memory_order_acq_rel);
                 const bool sceneChanged = _firstPerson.get() != player->firstPerson3D.get();
                 if (sceneChanged) _firstPerson = player->firstPerson3D;
                 {
-                    const auto* secondBase = process && process->equippedItems.size() > 1 ? process->equippedItems[1].item.object : nullptr;
-                    const auto secondForm = secondBase && secondBase->Is(RE::ENUM_FORM_ID::kWEAP) ? secondBase->GetFormID() : 0;
-                    const auto secondInstance = secondForm ? reinterpret_cast<std::uintptr_t>(process->equippedItems[1].item.instanceData.get()) : 0;
+                    const auto* second = equippedAt(process, 1);
+                    const auto secondForm = weaponForm(second);
+                    const auto secondInstance = secondForm ? reinterpret_cast<std::uintptr_t>(second->item.instanceData.get()) : 0;
                     updateSecondEquipped(secondForm, secondInstance, dirty || sceneChanged, now, revision);
                 }
                 if (dirty || sceneChanged || form != _equippedForm || instance != _equippedInstance) {
@@ -412,12 +430,13 @@ namespace vvf {
                     F4SE::GetMessagingInterface()->Dispatch(0x56564601, nullptr, 0, nullptr);
                 }
             }
-            // A second weapon, held through equipped index 1, has its own model under the first-person
-            // WeaponLeft node, outside the primary roots. It gets the same material rule on its own schedule.
+            // A second weapon, held through equipped index 1, has its own model named "Weapon  (<form>)" under
+            // the first-person WeaponLeft node, outside the primary roots. It gets the same material rule on its
+            // own schedule. Retiring a model detaches it, so a detached one is looked up again.
             void updateSecondEquipped(std::uint32_t form, std::uintptr_t instance, bool refresh, std::uint64_t now, std::uint64_t revision)
             {
-                if (refresh || form != _secondForm || instance != _secondInstance) {
-                    _secondAttachment.reset();
+                if (refresh || form != _secondForm || instance != _secondInstance || (_secondModel && !_secondModel->parent)) {
+                    _secondModel.reset();
                     _secondLookupAt = 0;
                     _secondForm = form;
                     _secondInstance = instance;
@@ -428,16 +447,20 @@ namespace vvf {
                     _secondSchedule = {};
                     return;
                 }
-                // A bounded name lookup, retried once a second until the node exists.
-                if (!_secondAttachment && now >= _secondLookupAt) {
-                    _secondLookupAt = now + 1000;
-                    weapon_scene::visitScene(_firstPerson.get(), [&](RE::NiAVObject* node) {
-                        if (node->name == "WeaponLeft") { _secondAttachment.reset(node); return false; }
+                // A bounded name lookup, retried until the model exists: it is built a moment after the equip,
+                // and its invisible parts show until this finds it.
+                if (!_secondModel && now >= _secondLookupAt) {
+                    _secondLookupAt = now + 100;
+                    char name[32]{};
+                    std::snprintf(name, sizeof(name), "Weapon  (%08X)", form);
+                    const auto search = weapon_scene::visitScene(_firstPerson.get(), [&](RE::NiAVObject* node) {
+                        if (node->name == name && node->parent && node->parent->name == "WeaponLeft") { _secondModel.reset(node); return false; }
                         return true;
                     });
+                    if (!_secondModel && (search.truncated || now >= _secondSchedule.deadline)) VVF_SAMPLE_WARN("Second equipped weapon model not found: form={:08X} visited={} truncated={}", form, search.visited, search.truncated);
                 }
-                if (!_secondAttachment) return;
-                const std::array<RE::NiAVObject*, 1> roots{ _secondAttachment.get() };
+                if (!_secondModel) return;
+                const std::array<RE::NiAVObject*, 1> roots{ _secondModel.get() };
                 const auto key = sceneKey(form, roots);
                 if (key != _secondKey) { _secondKey = key; _secondSchedule.request(now); }
                 if (!_secondSchedule.ready(now, revision)) return;
@@ -477,7 +500,7 @@ namespace vvf {
             PatchSchedule _equippedSchedule;
             weapon_material_visibility::State _secondEquipped;
             PatchSchedule _secondSchedule;
-            RE::NiPointer<RE::NiAVObject> _secondAttachment;
+            RE::NiPointer<RE::NiAVObject> _secondModel;
             std::uint64_t _secondKey = 0, _secondLookupAt = 0;
             std::uintptr_t _secondInstance = 0;
             std::uint32_t _secondForm = 0;
