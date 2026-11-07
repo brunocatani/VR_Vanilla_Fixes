@@ -1,6 +1,7 @@
 #include "RecoilRecovery.h"
 #include "Log.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -12,6 +13,9 @@ namespace vvf::recoil_recovery
 {
     namespace
     {
+        // The primary weapon and a second weapon held through its own equipped slot.
+        constexpr std::size_t kSlots = 2;
+
         // Keep native memory faults inside this boundary. SEH alone guards the
         // copy: this runs every frame, and a VirtualQuery per read is a kernel
         // call that costs more than the work. A faulting copy returns false.
@@ -61,60 +65,70 @@ namespace vvf::recoil_recovery
             if (!valid) spdlog::error("Recoil recovery: VR layout witnesses differ; correction disabled");
             return valid;
         }
+
+        void repairSlot(RE::PlayerCharacter* player, RE::EquippedItem* item, const std::size_t slot) noexcept
+        {
+            if (!item->item.object || item->item.object->formType != RE::ENUM_FORM_ID::kWEAP || !item->data) return;
+            const auto* weapon = static_cast<const RE::TESObjectWEAP*>(item->item.object);
+            if (weapon->weaponData.type.get() != RE::WEAPON_TYPE::kGun) return;
+            static const bool layoutVerified = verifyRuntimeLayout();
+            if (!layoutVerified) return;
+
+            const auto reject = [weapon, slot](const char* stage) {
+                VVF_SAMPLE_WARN("Recoil recovery: form={:08X} slot={} rejected at {}", weapon->formID, slot, stage);
+            };
+            auto* data = static_cast<RE::EquippedWeaponData*>(item->data.get());
+            std::uintptr_t vtable{};
+            if (!readValue(reinterpret_cast<const std::uintptr_t*>(data), vtable) ||
+                vtable != REL::Module::get().base() + 0x2D7FCF8) {
+                reject("equipped-data-type");
+                return;
+            }
+            RE::AimModel* aim{};
+            if (!readValue(&data->aimModel, aim)) {
+                reject("aim-model-pointer");
+                return;
+            }
+            if (!aim) return;
+            RE::Actor* owner{};
+            if (!readValue(&aim->actor, owner) || owner != player) {
+                reject("aim-model-player-owner");
+                return;
+            }
+            float spring{};
+            auto* field = &aim->aimModelData.aimModelRecoilDiminishSpringForce;
+            if (!readValue(field, spring)) {
+                reject("recovery-spring-read");
+                return;
+            }
+            if (!repairZeroSpring(spring)) return;
+            // Correct this player's live copy only. No AMDL form, OMOD, save data,
+            // or NPC is changed; re-equip/load creates a fresh copy checked here.
+            if (!copyNative(&spring, field, sizeof(spring), true)) {
+                reject("recovery-spring-write");
+                return;
+            }
+            // Normally once per equipped copy; bound diagnostics if another writer
+            // repeatedly resets the same live value.
+            static std::array<ULONGLONG, kSlots> nextCorrectionLog{};
+            const auto now = GetTickCount64();
+            if (now >= nextCorrectionLog[slot]) {
+                nextCorrectionLog[slot] = now + 1000;
+                spdlog::info("Recoil recovery: form={:08X} slot={} equipped runtime spring corrected 0 -> {}", weapon->formID, slot, spring);
+            }
+        }
     }
 
     void repairEquippedWeapon(RE::PlayerCharacter* player) noexcept
     {
         auto* process = player && player->currentProcess ? player->currentProcess->middleHigh : nullptr;
-        if (!process || process->equippedItems.empty()) return;
-        auto* item = std::addressof(process->equippedItems[0]);
-        if (!item->item.object || item->item.object->formType != RE::ENUM_FORM_ID::kWEAP || !item->data) return;
-        const auto* weapon = static_cast<const RE::TESObjectWEAP*>(item->item.object);
-        if (weapon->weaponData.type.get() != RE::WEAPON_TYPE::kGun) return;
-        static const bool layoutVerified = verifyRuntimeLayout();
-        if (!layoutVerified) return;
-
-        const auto reject = [weapon](const char* stage) {
-            VVF_SAMPLE_WARN("Recoil recovery: form={:08X} rejected at {}", weapon->formID, stage);
-        };
-        auto* data = static_cast<RE::EquippedWeaponData*>(item->data.get());
-        std::uintptr_t vtable{};
-        if (!readValue(reinterpret_cast<const std::uintptr_t*>(data), vtable) ||
-            vtable != REL::Module::get().base() + 0x2D7FCF8) {
-            reject("equipped-data-type");
-            return;
-        }
-        RE::AimModel* aim{};
-        if (!readValue(&data->aimModel, aim)) {
-            reject("aim-model-pointer");
-            return;
-        }
-        if (!aim) return;
-        RE::Actor* owner{};
-        if (!readValue(&aim->actor, owner) || owner != player) {
-            reject("aim-model-player-owner");
-            return;
-        }
-        float spring{};
-        auto* field = &aim->aimModelData.aimModelRecoilDiminishSpringForce;
-        if (!readValue(field, spring)) {
-            reject("recovery-spring-read");
-            return;
-        }
-        if (!repairZeroSpring(spring)) return;
-        // Correct this player's live copy only. No AMDL form, OMOD, save data,
-        // or NPC is changed; re-equip/load creates a fresh copy checked here.
-        if (!copyNative(&spring, field, sizeof(spring), true)) {
-            reject("recovery-spring-write");
-            return;
-        }
-        // Normally once per equipped copy; bound diagnostics if another writer
-        // repeatedly resets the same live value.
-        static ULONGLONG nextCorrectionLog = 0;
-        const auto now = GetTickCount64();
-        if (now >= nextCorrectionLog) {
-            nextCorrectionLog = now + 1000;
-            spdlog::info("Recoil recovery: form={:08X} equipped runtime spring corrected 0 -> {}", weapon->formID, spring);
+        if (!process) return;
+        // Every equipped gun owns its aim model copy: E526A0 takes the slot index
+        // and ECC740 reads that slot's EquippedWeaponData+20. A second weapon held
+        // in slot 1 fires through its own copy, so its recovery needs the same fix.
+        const auto count = (std::min)(static_cast<std::size_t>(process->equippedItems.size()), kSlots);
+        for (std::size_t slot = 0; slot < count; ++slot) {
+            repairSlot(player, std::addressof(process->equippedItems[static_cast<std::uint32_t>(slot)]), slot);
         }
     }
 }
