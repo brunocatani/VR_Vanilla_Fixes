@@ -4,6 +4,7 @@
 #include "WeaponTextureAlphaCache.h"
 #include "Log.h"
 #include <cstring>
+#include <RPS/Runtime/HookChain.h>
 
 namespace vvf::workbench {
     namespace {
@@ -148,15 +149,24 @@ namespace vvf::workbench {
         // agree on manager +110. The update tail is inherited by ExamineMenu
         // (vtable 142D52068, slot +28) and crafting menus. Wrap only these paths,
         // preserving shared inventory/preview hooks, including Inventory3DFix.
-        constexpr std::array<std::uint8_t, 12> updateBytes{
-            0x48,0x81,0xC1,0x10,0x01,0x00,0x00,0xE9,0x34,0xC7,0x70,0x00};
-        constexpr std::array<std::uint8_t, 12> destroyBytes{
-            0x48,0x8D,0x8F,0x10,0x01,0x00,0x00,0xE8,0xE3,0xC9,0x70,0x00};
+        // The manager offset loads before the patched tail jump and call; those two
+        // reach the native functions or another plugin's detour, and the hooks call
+        // through whichever is there (write_call/write_branch return it).
+        constexpr std::array<std::uint8_t, 7> updateBytes{ 0x48,0x81,0xC1,0x10,0x01,0x00,0x00 };
+        constexpr std::array<std::uint8_t, 5> updateJump{ 0xE9,0x34,0xC7,0x70,0x00 };
+        constexpr std::array<std::uint8_t, 7> destroyBytes{ 0x48,0x8D,0x8F,0x10,0x01,0x00,0x00 };
         const auto base = REL::Module::get().base();
+        const auto update = RPS::Runtime::HookChain::resolveEntry(base + 0xBFA737, updateJump);
+        const auto destroy = RPS::Runtime::HookChain::resolveCall(base + 0xBFA1D8, base + 0xBFA1D8 + 5 + 0x0070C9E3);
         if (std::memcmp(reinterpret_cast<const void*>(base + 0xBFA730), updateBytes.data(), updateBytes.size()) ||
-            std::memcmp(reinterpret_cast<const void*>(base + 0xBFA1D1), destroyBytes.data(), destroyBytes.size())) {
+            std::memcmp(reinterpret_cast<const void*>(base + 0xBFA1D1), destroyBytes.data(), destroyBytes.size()) ||
+            !update || !destroy) {
             spdlog::error("Workbench culling not installed: native preview update/teardown instructions differ");
             return false;
+        }
+        for (const auto* resolved : { &update, &destroy }) {
+            if (resolved->foreign())
+                spdlog::info("Workbench culling: a preview call is already hooked by {}; VVF calls through it", resolved->owner);
         }
         auto& trampoline = F4SE::GetTrampoline();
         nativeDestroy = reinterpret_cast<ManagerCall>(trampoline.write_call<5>(base + 0xBFA1D8, destroyHook));
