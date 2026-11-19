@@ -73,6 +73,9 @@ if(BUILD_TESTING)
   add_executable(WorkbenchPreviewTests tests/WorkbenchPreviewTests.cpp)
   target_include_directories(WorkbenchPreviewTests PRIVATE src)
   add_test(NAME WorkbenchPreviewTests COMMAND WorkbenchPreviewTests)
+  add_executable(LeveledListSearchTests tests/LeveledListSearchTests.cpp)
+  target_include_directories(LeveledListSearchTests PRIVATE src)
+  add_test(NAME LeveledListSearchTests COMMAND LeveledListSearchTests)
 endif()
 
 # Tests share build-fast but stay out of the default build, so building and deploying the

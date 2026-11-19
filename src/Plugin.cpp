@@ -1,4 +1,5 @@
 #include "F4SEPapyrusFixes.h"
+#include "LeveledListSearch.h"
 #include "Runtime.h"
 #include "WorkbenchVisibility.h"
 #include <spdlog/sinks/basic_file_sink.h>
@@ -89,6 +90,8 @@ extern "C" __declspec(dllexport) bool F4SEAPI F4SEPlugin_Load(const F4SE::LoadIn
         spdlog::set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%l] %v");
         spdlog::flush_on(spdlog::level::info);
         spdlog::info("VR Vanilla Fixes 0.1.0: global equipped and loose weapon material culling");
+        // Before the data load: the game searches leveled lists while loading its data and again on the first save load.
+        (void)vvf::leveled::install();
         vvf::f4se_papyrus::verifyEngineCode();
         const auto* papyrus = F4SE::GetPapyrusInterface();
         if (!papyrus || !papyrus->Register(vvf::f4se_papyrus::bind)) {
