@@ -76,6 +76,9 @@ if(BUILD_TESTING)
   add_executable(LeveledListSearchTests tests/LeveledListSearchTests.cpp)
   target_include_directories(LeveledListSearchTests PRIVATE src)
   add_test(NAME LeveledListSearchTests COMMAND LeveledListSearchTests)
+  add_executable(FormArrayRemovalTests tests/FormArrayRemovalTests.cpp)
+  target_include_directories(FormArrayRemovalTests PRIVATE src)
+  add_test(NAME FormArrayRemovalTests COMMAND FormArrayRemovalTests)
 endif()
 
 # Tests share build-fast but stay out of the default build, so building and deploying the

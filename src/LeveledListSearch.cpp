@@ -1,6 +1,5 @@
 #include "LeveledListSearch.h"
-#include <array>
-#include <cstring>
+#include "CodePatch.h"
 
 namespace vvf::leveled {
     namespace {
@@ -27,34 +26,66 @@ namespace vvf::leveled {
             static std::uint32_t id(const Form* form) noexcept { return form->GetFormID(); }
         };
 
-        // Called by the engine on whichever thread searches (its data load and its save load use different worker
-        // threads), never re-entered: the search calls no engine code. Each thread keeps its own scratch, so there is
-        // no shared state and no lock.
+        // Thread model: the engine searches on whichever thread runs a pass (the data load pass on the loading
+        // thread, the per-weapon passes on a task thread after it). A pass and its lookups run on one thread and the
+        // search calls no engine code, so each thread keeps its own scratch and pass state: no shared state, no lock.
+        thread_local Scratch   scratch;
+        thread_local PassCache pass;
+
         bool containsForm(const RE::TESLeveledList* list, std::uint32_t formID) noexcept
         {
-            thread_local Scratch scratch;
-            return contains<EngineLists>(list, formID, scratch);
+            return answer<EngineLists>(list, formID, scratch, pass);
         }
 
-        constexpr std::uintptr_t kSearchRva = 0x340360;
+        // The weapon value passes: 1403348F0 checks every race and weapon once after the data load (its only caller is
+        // 1407F3C20), 1403345E0 computes one weapon's values from the NPCs that carry it. Both return a flag in RAX.
+        using Pass = std::uint64_t (*)(void*);
+        Pass dataPass = nullptr, weaponPass = nullptr;
+
+        struct PassScope
+        {
+            PassScope() noexcept { pass.enter(); }
+            ~PassScope() { pass.leave(); }
+            PassScope(const PassScope&) = delete;
+            PassScope& operator=(const PassScope&) = delete;
+        };
+        std::uint64_t runDataPass(void* self) noexcept
+        {
+            PassScope scope;
+            return dataPass(self);
+        }
+        std::uint64_t runWeaponPass(void* weapon) noexcept
+        {
+            PassScope scope;
+            return weaponPass(weapon);
+        }
+
+        constexpr std::uintptr_t kSearchRva = 0x340360, kDataPassRva = 0x3348F0, kWeaponPassRva = 0x3345E0;
         // mov [rsp+10h],edx; push rbx; push rbp; push rdi; sub rsp,20h; xor ebp,ebp; then the first byte of lea
         constexpr std::array<std::uint8_t, 14> kSearchPrologue{ 0x89, 0x54, 0x24, 0x10, 0x53, 0x55, 0x57,
                                                                 0x48, 0x83, 0xEC, 0x20, 0x33, 0xED, 0x48 };
+        constexpr std::uintptr_t kDataPassSite = 0x7F3C7A;  // in 1407F3C20
+        // 1407F3C20 (synchronous loop), 1407F4950 (task after the data load), 1407F49B0, 1407F49E0, 1407F5320
+        constexpr std::array<std::uintptr_t, 5> kWeaponPassSites{ 0x7F3D98, 0x7F498A, 0x7F49BC, 0x7F49E9, 0x7F5359 };
     }
 
     bool install()
     {
-        const auto target = REL::Module::get().base() + kSearchRva;
-        if (std::memcmp(reinterpret_cast<const void*>(target), kSearchPrologue.data(), kSearchPrologue.size()) != 0) {
-            spdlog::error("Leveled list search at {:X} has unexpected code (patched by another plugin?); not replaced", target);
-            return false;
-        }
-        // jmp [rip+0] to the replacement: the whole function is replaced, so its first 14 bytes can be overwritten.
-        std::array<std::uint8_t, 14> jump{ 0xFF, 0x25, 0, 0, 0, 0 };
-        const auto destination = reinterpret_cast<std::uintptr_t>(&containsForm);
-        std::memcpy(jump.data() + 6, &destination, sizeof(destination));
-        REL::safe_write(target, jump.data(), jump.size());
+        if (!code::replaceFunction(kSearchRva, kSearchPrologue, reinterpret_cast<const void*>(&containsForm), "Leveled list search")) return false;
         spdlog::info("Leveled list search replaced: each nested list is searched once per lookup");
+
+        // The pass markers only add reuse of answers; without them every lookup still searches correctly.
+        bool sitesOk = code::callsTo(kDataPassSite, kDataPassRva);
+        for (const auto site : kWeaponPassSites) sitesOk = sitesOk && code::callsTo(site, kWeaponPassRva);
+        if (!sitesOk) {
+            spdlog::error("Weapon value pass call sites have unexpected code; leveled list answers are not reused within passes");
+            return true;
+        }
+        auto&      trampoline = F4SE::GetTrampoline();
+        const auto base = REL::Module::get().base();
+        dataPass = reinterpret_cast<Pass>(trampoline.write_call<5>(base + kDataPassSite, &runDataPass));
+        for (const auto site : kWeaponPassSites) weaponPass = reinterpret_cast<Pass>(trampoline.write_call<5>(base + site, &runWeaponPass));
+        spdlog::info("Weapon value passes marked: leveled list answers are reused within a pass");
         return true;
     }
 }

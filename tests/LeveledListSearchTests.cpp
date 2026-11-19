@@ -126,6 +126,43 @@ int main()
         ok &= expect("a later search starts empty", vvf::leveled::contains<Traits>(&wide[4998], 0x77, scratch));
     }
 
+    // inside a pass a repeated question is answered from the cache, with the same answer as a fresh search; the
+    // cache keeps working past its first table size and starts empty in the next pass
+    {
+        std::vector<Node> lists(3000);
+        std::vector<Form> listForms(lists.size()), items(lists.size());
+        for (std::size_t i = 0; i < lists.size(); ++i) {
+            items[i].id = static_cast<std::uint32_t>(i);
+            listForms[i].list = &lists[i];
+            lists[i].entries = { &items[i] };
+            if (i > 0) lists[i].entries.push_back(&listForms[i - 1]);
+        }
+        vvf::leveled::PassCache pass;
+        for (int round = 0; round < 2; ++round) {
+            pass.enter();
+            for (int repeat = 0; repeat < 3; ++repeat) {
+                for (std::size_t i = 0; i < lists.size(); i += 3) {
+                    for (const std::uint32_t target : { std::uint32_t(i / 2), std::uint32_t(i + 1) }) {
+                        ok &= expect("cached answer equals a fresh search",
+                            vvf::leveled::answer<Traits>(&lists[i], target, scratch, pass) == vvf::leveled::contains<Traits>(&lists[i], target, scratch));
+                    }
+                }
+            }
+            pass.leave();
+            ok &= expect("pass closes", pass.depth == 0);
+        }
+        // outside a pass nothing is cached: a list edited between passes is searched again
+        pass.enter();
+        ok &= expect("answer before the edit", !vvf::leveled::answer<Traits>(&lists[0], 0x55, scratch, pass));
+        pass.leave();
+        Form added{ 0x55 };
+        lists[0].entries.push_back(&added);
+        ok &= expect("edit between passes is seen", vvf::leveled::answer<Traits>(&lists[0], 0x55, scratch, pass));
+        pass.enter();
+        ok &= expect("next pass starts without old answers", vvf::leveled::answer<Traits>(&lists[0], 0x55, scratch, pass));
+        pass.leave();
+    }
+
     if (ok) std::printf("LeveledListSearchTests passed\n");
     return ok ? 0 : 1;
 }

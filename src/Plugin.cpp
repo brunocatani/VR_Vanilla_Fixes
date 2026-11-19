@@ -1,4 +1,5 @@
 #include "F4SEPapyrusFixes.h"
+#include "FormArrayRemoval.h"
 #include "LeveledListSearch.h"
 #include "Runtime.h"
 #include "WorkbenchVisibility.h"
@@ -34,7 +35,6 @@ namespace {
                 return false;
             }
         }
-        F4SE::AllocTrampoline(64);
         auto& trampoline = F4SE::GetTrampoline();
         activePump = reinterpret_cast<Pump>(trampoline.write_call<5>(sites[0], &pumpActive));
         pausedPump = reinterpret_cast<Pump>(trampoline.write_call<5>(sites[1], &pumpPaused));
@@ -90,8 +90,13 @@ extern "C" __declspec(dllexport) bool F4SEAPI F4SEPlugin_Load(const F4SE::LoadIn
         spdlog::set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%l] %v");
         spdlog::flush_on(spdlog::level::info);
         spdlog::info("VR Vanilla Fixes 0.1.0: global equipped and loose weapon material culling");
-        // Before the data load: the game searches leveled lists while loading its data and again on the first save load.
+        // One trampoline for every call-site hook of the plugin (14 bytes each): the game update pump (2), workbench
+        // culling (1), the weapon value passes (6).
+        F4SE::AllocTrampoline(192);
+        // Before the data load: the game searches leveled lists in its weapon value passes right after loading its
+        // data, and stops quests (removing the forms they created) on every save load.
         (void)vvf::leveled::install();
+        (void)vvf::form_removal::install();
         vvf::f4se_papyrus::verifyEngineCode();
         const auto* papyrus = F4SE::GetPapyrusInterface();
         if (!papyrus || !papyrus->Register(vvf::f4se_papyrus::bind)) {
