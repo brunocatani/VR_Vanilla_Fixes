@@ -101,4 +101,6 @@ namespace vvf::leveled {
 
     // Replaces the engine's search (140340360 and its recursion 14033C300) for every caller.
     bool install();
+    // temporary: logs and resets the call-pattern trace
+    void reportTrace(const char* phase);
 }
