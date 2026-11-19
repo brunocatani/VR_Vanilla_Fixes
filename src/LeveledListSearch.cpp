@@ -1,8 +1,6 @@
 #include "LeveledListSearch.h"
 #include <array>
 #include <cstring>
-#include <mutex>
-#include <unordered_set>
 
 namespace vvf::leveled {
     namespace {
@@ -29,67 +27,19 @@ namespace vvf::leveled {
             static std::uint32_t id(const Form* form) noexcept { return form->GetFormID(); }
         };
 
-        // Temporary call-pattern trace: how many lookups, how many distinct (list, form) questions, lists visited and
-        // time spent, reported per load phase. Guarded by one mutex; removed once the pattern is measured.
-        struct Trace
-        {
-            std::mutex                                                   lock;
-            std::uint64_t                                                calls = 0, found = 0, visits = 0;
-            std::int64_t                                                 ticks = 0;
-            std::unordered_set<std::uint64_t>                            pairs, roots, targets;
-        };
-        Trace&                     trace() { static Trace t; return t; }
-        thread_local std::uint64_t traceVisits = 0;
-        struct TracedLists : EngineLists
-        {
-            static std::size_t count(const Node* list) noexcept { ++traceVisits; return EngineLists::count(list); }
-        };
-
         // Called by the engine on whichever thread searches (its data load and its save load use different worker
         // threads), never re-entered: the search calls no engine code. Each thread keeps its own scratch, so there is
         // no shared state and no lock.
         bool containsForm(const RE::TESLeveledList* list, std::uint32_t formID) noexcept
         {
             thread_local Scratch scratch;
-            LARGE_INTEGER        t0, t1;
-            QueryPerformanceCounter(&t0);
-            traceVisits = 0;
-            const bool result = contains<TracedLists>(list, formID, scratch);
-            QueryPerformanceCounter(&t1);
-            auto&            t = trace();
-            std::scoped_lock guard(t.lock);
-            ++t.calls;
-            t.found += result;
-            t.visits += traceVisits;
-            t.ticks += t1.QuadPart - t0.QuadPart;
-            const auto root = reinterpret_cast<std::uintptr_t>(list);
-            t.pairs.insert(root * 0x9E3779B97F4A7C15ull ^ formID);
-            t.roots.insert(root);
-            t.targets.insert(formID);
-            return result;
+            return contains<EngineLists>(list, formID, scratch);
         }
 
         constexpr std::uintptr_t kSearchRva = 0x340360;
         // mov [rsp+10h],edx; push rbx; push rbp; push rdi; sub rsp,20h; xor ebp,ebp; then the first byte of lea
         constexpr std::array<std::uint8_t, 14> kSearchPrologue{ 0x89, 0x54, 0x24, 0x10, 0x53, 0x55, 0x57,
                                                                 0x48, 0x83, 0xEC, 0x20, 0x33, 0xED, 0x48 };
-    }
-
-    void reportTrace(const char* phase)
-    {
-        auto&            t = trace();
-        std::scoped_lock guard(t.lock);
-        LARGE_INTEGER    frequency;
-        QueryPerformanceFrequency(&frequency);
-        spdlog::info("Leveled search trace [{}]: {} lookups ({} found), {} distinct (list, form), {} lists, {} forms, "
-                     "{} lists visited, {:.2f} s",
-            phase, t.calls, t.found, t.pairs.size(), t.roots.size(), t.targets.size(), t.visits,
-            static_cast<double>(t.ticks) / static_cast<double>(frequency.QuadPart));
-        t.calls = t.found = t.visits = 0;
-        t.ticks = 0;
-        t.pairs.clear();
-        t.roots.clear();
-        t.targets.clear();
     }
 
     bool install()

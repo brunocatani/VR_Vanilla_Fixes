@@ -45,7 +45,6 @@ namespace {
         try {
             switch (message->type) {
             case F4SE::MessagingInterface::kGameLoaded: {
-                vvf::leveled::reportTrace("data load");
                 const auto settings = vvf::loadSettings();
                 if (!settings.weaponMaterialVisibility && !settings.recoilRecovery) {
                     spdlog::info("Both fixes disabled; no update hooks or feature workers installed");
@@ -57,9 +56,6 @@ namespace {
             }
             case F4SE::MessagingInterface::kPreLoadGame: vvf::endSession(); break;
             case F4SE::MessagingInterface::kPostLoadGame:
-                vvf::leveled::reportTrace("save load");
-                vvf::beginSession();
-                break;
             case F4SE::MessagingInterface::kNewGame: vvf::beginSession(); break;
             default: break;
             }
