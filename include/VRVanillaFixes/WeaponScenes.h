@@ -1,7 +1,12 @@
 #pragma once
 #include <cstdint>
 
+// WeaponScenes: VRVanillaFixes.dll exports kQueryExport.
 namespace vvf::api {
+    inline constexpr std::uint32_t kMajor = 1;
+    inline constexpr std::uint32_t kMinor = 0;
+    inline constexpr char kQueryExport[] = "VVF_GetWeaponScenes";
+
     // Independent of the existing 0x56564601 collision-refresh notification.
     enum class SceneStatus : std::uint32_t {
         Ready, TexturesPending, MaterialUnavailable, Disabled, Rejected
@@ -35,7 +40,7 @@ namespace vvf::api {
     };
     static_assert(sizeof(WeaponScenesV1) == 32);
 
-    // Export: VVF_GetWeaponScenes. Tables live until DLL unload. Exact major,
+    // Type of the kQueryExport function. Tables live until DLL unload. Exact major,
     // minimum minor and required size are all negotiated; unsupported requests
     // return null. This table is V1.0 and never changes its existing prefix.
     using GetWeaponScenes = const WeaponScenesV1* (*)(std::uint32_t major,

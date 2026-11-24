@@ -1,7 +1,7 @@
 #include "Runtime.h"
 
 namespace {
-    const vvf::api::WeaponScenesV1 table{sizeof(table), 1, 0, vvf::prepareWeaponDisplay, vvf::referenceChanged};
+    const vvf::api::WeaponScenesV1 table{sizeof(table), vvf::api::kMajor, vvf::api::kMinor, vvf::prepareWeaponDisplay, vvf::referenceChanged};
 }
 
 extern "C" __declspec(dllexport) const vvf::api::WeaponScenesV1* VVF_GetWeaponScenes(
