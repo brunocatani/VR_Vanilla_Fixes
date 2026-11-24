@@ -29,7 +29,7 @@ Every fix checks the game's code before it changes anything. Where the code is n
 
 ## Install
 
-VR Vanilla Fixes has no release yet. This README describes current source.
+Install the zip from [Releases](https://github.com/brunocatani/VR_Vanilla_Fixes/releases/latest) with your mod manager.
 
 ### Requirements
 
