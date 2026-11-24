@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(VRVanillaFixes VERSION 0.1.0 LANGUAGES CXX)
+project(VRVanillaFixes VERSION 1.0.0 LANGUAGES CXX)
 if(PROJECT_SOURCE_DIR STREQUAL PROJECT_BINARY_DIR)
   message(FATAL_ERROR "Use an out-of-source build.")
 endif()

@@ -89,7 +89,7 @@ extern "C" __declspec(dllexport) bool F4SEAPI F4SEPlugin_Load(const F4SE::LoadIn
         spdlog::set_default_logger(log);
         spdlog::set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%l] %v");
         spdlog::flush_on(spdlog::level::info);
-        spdlog::info("VR Vanilla Fixes 0.1.0: global equipped and loose weapon material culling");
+        spdlog::info("VR Vanilla Fixes 1.0.0: global equipped and loose weapon material culling");
         // One trampoline for every call-site hook of the plugin (14 bytes each): the game update pump (2), workbench
         // culling (1), the weapon value passes (6).
         F4SE::AllocTrampoline(192);
