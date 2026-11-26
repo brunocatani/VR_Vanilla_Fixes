@@ -175,18 +175,11 @@ namespace vvf::f4se_papyrus
             return !traversal.truncated;
         }
 
-        // ObjectReference.ApplyMaterialSwap(MatSwap akSwap, bool abRenameMaterial = false) -> MatSwap:RemapData[]
-        // F4SE semantics: swap the materials of the reference's third- and first-person 3D, and
-        // return the reverse mapping (target -> source, with each material's previous color index).
-        // Runs on the main thread (bound not callable from tasklets), as F4SE's delayed version did.
-        std::vector<RemapData> applyMaterialSwap(RE::GameScript::RefrOrInventoryObj a_self, RE::BGSMaterialSwap* a_swap, bool a_rename)
+        // Main thread only: ApplyMaterialData and ClearRenderPasses return the geometry's render
+        // passes to the engine's pool, and the render thread may still be replaying them.
+        std::vector<RemapData> swapMaterials(RE::TESObjectREFR* reference, RE::BGSMaterialSwap* a_swap, bool a_rename)
         {
-            static bool announced = false;
-            if (!std::exchange(announced, true)) {
-                spdlog::info("ObjectReference.ApplyMaterialSwap served by VR Vanilla Fixes");
-            }
             std::vector<RemapData> result;
-            auto* reference = a_self.Reference() ? a_self.Reference() : a_self.Container();
             if (!reference || !a_swap) {
                 return result;
             }
@@ -216,6 +209,31 @@ namespace vvf::f4se_papyrus
             }
             return result;
         }
+
+        // ObjectReference.ApplyMaterialSwap(MatSwap akSwap, bool abRenameMaterial = false) -> MatSwap:RemapData[]
+        // F4SE semantics: swap the materials of the reference's third- and first-person 3D, and
+        // return the reverse mapping (target -> source, with each material's previous color index).
+        // Latent, as F4SE's own version: the VM calls natives on job threads that run while the
+        // render thread replays the frame's passes, and a pass freed there was drawn freed (the
+        // RenderPassArray::Clear and pass-draw crashes on wand HUD and face geometry). The swap runs
+        // as an F4SE task on the main thread and its result returns to the waiting script.
+        std::vector<RemapData> applyMaterialSwap(RE::BSScript::IVirtualMachine& a_vm, std::uint32_t a_stackID,
+            RE::GameScript::RefrOrInventoryObj a_self, RE::BGSMaterialSwap* a_swap, bool a_rename)
+        {
+            static bool announced = false;
+            if (!std::exchange(announced, true)) {
+                spdlog::info("ObjectReference.ApplyMaterialSwap served by VR Vanilla Fixes");
+            }
+            auto* reference = a_self.Reference() ? a_self.Reference() : a_self.Container();
+            const auto handle = reference ? reference->GetHandle() : RE::ObjectRefHandle{};
+            F4SE::GetTaskInterface()->AddTask([vm = &a_vm, a_stackID, handle, a_swap, a_rename] {
+                const auto target = handle.get();
+                RE::BSScript::Variable value;
+                RE::BSScript::PackVariable(value, swapMaterials(target.get(), a_swap, a_rename));
+                vm->ReturnFromLatent(a_stackID, value);
+            });
+            return {};
+        }
     }
 
     bool verifyEngineCode()
@@ -236,7 +254,11 @@ namespace vvf::f4se_papyrus
         if (!a_vm || !s_engineCodeVerified) {
             return true;
         }
-        a_vm->BindNativeMethod("ObjectReference", "ApplyMaterialSwap", applyMaterialSwap, false);
+        if (!F4SE::GetTaskInterface()) {
+            spdlog::error("F4SE task interface unavailable; F4SE ApplyMaterialSwap is not replaced");
+            return true;
+        }
+        a_vm->BindNativeMethod("ObjectReference", "ApplyMaterialSwap", applyMaterialSwap, false, true);
         spdlog::info("Replaced F4SE ObjectReference.ApplyMaterialSwap with the VR layout version");
         return true;
     }

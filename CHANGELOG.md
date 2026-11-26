@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Random crashes in the renderer (often on the wand HUD or an NPC's face) after
+  a script called `ObjectReference.ApplyMaterialSwap`: the swap ran on a script
+  thread and freed render passes the renderer was still drawing. It now runs on
+  the main thread and returns its result to the script a frame later, as
+  F4SE's own version does.
+
 ## 1.0.0
 
 First release.
