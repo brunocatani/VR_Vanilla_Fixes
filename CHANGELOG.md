@@ -1,15 +1,5 @@
 # Changelog
 
-## Unreleased
-
-### Fixed
-
-- Random crashes in the renderer (often on the wand HUD or an NPC's face) after
-  a script called `ObjectReference.ApplyMaterialSwap`: the swap ran on a script
-  thread and freed render passes the renderer was still drawing. It now runs on
-  the main thread and returns its result to the script a frame later, as
-  F4SE's own version does.
-
 ## 0.1.0
 
 First release.
@@ -23,7 +13,9 @@ First release.
   it is equipped, so its aim recovers after a shot. `RecoilRecovery` in
   `[Fixes]` turns it off.
 - `ObjectReference.ApplyMaterialSwap` works in VR: F4SEVR's version, which reads
-  the flat game's layouts, is replaced.
+  the flat game's layouts, is replaced. The swap runs on the main thread and
+  returns its result to the script a frame later, as F4SE's own version does,
+  so a script that calls it cannot crash the renderer.
 - Loading is faster with a large load order: the game's search through nested
   leveled lists visits each list once and reuses its answers.
 - Loading a save is faster with a large load order: removing the forms a
