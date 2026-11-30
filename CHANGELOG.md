@@ -10,7 +10,7 @@
   the main thread and returns its result to the script a frame later, as
   F4SE's own version does.
 
-## 1.0.0
+## 0.1.0
 
 First release.
 
